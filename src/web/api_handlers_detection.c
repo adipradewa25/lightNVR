@@ -131,6 +131,40 @@ void handle_get_detection_results(const http_request_t *req, http_response_t *re
         http_response_set_json_error(res, 500, "Failed to get detection results");
         return;
     }
+
+    // Live View should show only the newest model-detection batch. The database
+    // stores all detections from one inference with the same second-resolution
+    // timestamp. Keep active external-motion intervals as well so motion events
+    // are not hidden while they remain open. Explicit time-range/history queries
+    // retain their existing behavior.
+    if (start_time == 0 && end_time == 0 && result.count > 0) {
+        const time_t latest_timestamp = timestamps[0];
+        const time_t now = time(NULL);
+        int kept = 0;
+
+        for (int i = 0; i < result.count; i++) {
+            const int latest_batch = timestamps[i] == latest_timestamp;
+            const int active_motion =
+                end_timestamps[i] > timestamps[i] &&
+                end_timestamps[i] >= now;
+
+            if (latest_batch || active_motion) {
+                if (kept != i) {
+                    result.detections[kept] = result.detections[i];
+                    timestamps[kept] = timestamps[i];
+                    end_timestamps[kept] = end_timestamps[i];
+                }
+                kept++;
+            }
+        }
+
+        if (kept < result.count) {
+            log_debug("Live detection response for %s: filtered %d rows to %d "
+                      "(latest batch plus active motion intervals)",
+                      stream_name, result.count, kept);
+        }
+        result.count = kept;
+    }
     
     // Create JSON response
     cJSON *response = cJSON_CreateObject();
