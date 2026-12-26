@@ -960,6 +960,7 @@ pub struct config_t {
     pub mqtt_ha_snapshot_interval: ::core::ffi::c_int,
     pub health: system_health_policy_settings_t,
     pub detection_engine: detection_engine_config_t,
+    pub playback_detection_limit: ::core::ffi::c_int,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
@@ -1146,7 +1147,7 @@ pub const O_WRONLY: ::core::ffi::c_int = 0o1 as ::core::ffi::c_int;
 pub const O_CREAT: ::core::ffi::c_int = 0o100 as ::core::ffi::c_int;
 pub const O_TRUNC: ::core::ffi::c_int = 0o1000 as ::core::ffi::c_int;
 pub const LIGHTNVR_VERSION_STRING: [::core::ffi::c_char; 7] =
-    unsafe { ::core::mem::transmute::<[u8; 7], [::core::ffi::c_char; 7]>(*b"0.51.1\0") };
+    unsafe { ::core::mem::transmute::<[u8; 7], [::core::ffi::c_char; 7]>(*b"0.52.0\0") };
 pub const O_CLOEXEC: ::core::ffi::c_int = __O_CLOEXEC;
 pub const MOSQ_LOG_INFO: ::core::ffi::c_int = 1;
 pub const MOSQ_LOG_NOTICE: ::core::ffi::c_int = 2;

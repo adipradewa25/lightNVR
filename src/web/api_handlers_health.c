@@ -49,12 +49,13 @@ static bool is_web_server_thread_running(void);
 static bool restart_web_server(void);
 
 // Global variables for health check
-static time_t g_last_health_check = 0;
 static atomic_bool g_is_healthy = true;
 static atomic_int g_failed_health_checks = 0;
 static atomic_int g_total_requests = 0;
 static atomic_int g_failed_requests = 0;
-static time_t g_start_time = 0;
+static struct timespec g_start_time_monotonic = {0, 0};
+// Generated Rust atomic intrinsics require an integer or pointer operand.
+static atomic_int g_start_time_monotonic_initialized = 0;
 
 // Add these variables to track server restart
 static atomic_bool g_server_needs_restart = false;
@@ -71,6 +72,9 @@ static atomic_bool g_health_thread_stopping = false;
 /* Serialize ownership, joins, and configuration changes. A timed-out worker
  * stays joinable and owned until its exit is observed; it is never detached. */
 static pthread_mutex_t g_health_lifecycle_mutex = PTHREAD_MUTEX_INITIALIZER;
+// Serialize listener operations with stop and restart cancellation. The worker
+// cannot take the lifecycle lock because stop holds it while waiting for exit.
+static pthread_mutex_t g_restart_mutex = PTHREAD_MUTEX_INITIALIZER;
 static bool g_health_thread_created = false;
 static int g_health_check_interval = 10; // seconds
 
@@ -91,10 +95,15 @@ static bool g_web_server_thread_running = false;
 static pthread_mutex_t g_web_server_thread_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 double get_process_uptime_seconds(void) {
-    if (g_start_time <= 0) {
+    struct timespec now;
+
+    if (!atomic_load(&g_start_time_monotonic_initialized) ||
+        clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
         return 0;
     }
-    double uptime = difftime(time(NULL), g_start_time);
+
+    double uptime = (double)(now.tv_sec - g_start_time_monotonic.tv_sec) +
+                    (double)(now.tv_nsec - g_start_time_monotonic.tv_nsec) / 1000000000.0;
     return uptime > 0 ? uptime : 0;
 }
 
@@ -139,6 +148,8 @@ static bool perform_health_check(void) {
     chunk.memory = malloc(1);
     if (!chunk.memory) {
         log_error("Failed to allocate initial buffer for health check response");
+        g_failed_health_checks++;
+        g_is_healthy = false;
         return false;
     }
     chunk.memory[0] = '\0';
@@ -147,12 +158,16 @@ static bool perform_health_check(void) {
     curl = curl_easy_init();
     if (!curl) {
         log_error("Failed to initialize curl for health check");
+        g_failed_health_checks++;
+        g_is_healthy = false;
         free(chunk.memory);
         return false;
     }
 
     // Set curl options
     curl_easy_setopt(curl, CURLOPT_URL, g_health_check_url);
+    // Ensure loopback/self-health probe is never routed through proxy settings.
+    curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_memory_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&chunk);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L); // 5 second timeout
@@ -184,8 +199,6 @@ static bool perform_health_check(void) {
             log_debug("Health check succeeded with response: %s", chunk.memory);
             success = true;
 
-            // Update last health check time
-            g_last_health_check = time(NULL);
             g_is_healthy = true;
             g_failed_health_checks = 0;
         } else {
@@ -209,37 +222,56 @@ static bool perform_health_check(void) {
  * empty camera inventory; authenticated callers receive only authorized
  * camera metrics.
  */
-static int filter_authorized_stream_metrics(const http_request_t *req,
+static int compare_camera_name_ptrs(const void *a, const void *b) {
+    const char *const *lhs = (const char *const *)a;
+    const char *const *rhs = (const char *const *)b;
+    return strcmp(*lhs, *rhs);
+}
+
+static int compare_snapshot_name_to_camera_name(const void *key,
+                                                const void *elem) {
+    const char *snapshot_name = (const char *)key;
+    const char *const *camera_name = (const char *const *)elem;
+    return strcmp(snapshot_name, *camera_name);
+}
+
+static int filter_authorized_stream_metrics(const user_t *user,
                                             stream_metrics_t *snapshots,
                                             int *count) {
-    if (!req || !count || *count <= 0 || !g_config.web_auth_enabled) return 0;
-
-    user_t user;
-    memset(&user, 0, sizeof(user));
-    if (!httpd_check_action_access(req, &user)) {
-        *count = 0;
-        return 0;
-    }
+    if (!user || *count <= 0) return 0;
 
     fleet_camera_t *cameras = NULL;
     int camera_count = 0;
     if (db_fleet_camera_load(&cameras, &camera_count) != 0) return -1;
-    if (authorization_filter_visible_cameras(&user, cameras,
+    if (authorization_filter_visible_cameras(user, cameras,
                                              &camera_count) != 0) {
         free(cameras);
         return -1;
     }
 
+    const char **authorized_names = NULL;
+    if (camera_count > 0) {
+        authorized_names =
+            (const char **)malloc((size_t)camera_count * sizeof(*authorized_names));
+        if (!authorized_names) {
+            free(cameras);
+            return -1;
+        }
+        for (int camera_index = 0; camera_index < camera_count; camera_index++) {
+            authorized_names[camera_index] = cameras[camera_index].name;
+        }
+        qsort(authorized_names, (size_t)camera_count, sizeof(*authorized_names),
+              compare_camera_name_ptrs);
+    }
+
     int visible_count = 0;
     for (int snapshot_index = 0; snapshot_index < *count; snapshot_index++) {
         bool visible = false;
-        for (int camera_index = 0; camera_index < camera_count;
-             camera_index++) {
-            if (strcmp(snapshots[snapshot_index].stream_name,
-                       cameras[camera_index].name) == 0) {
-                visible = true;
-                break;
-            }
+        if (camera_count > 0) {
+            visible = bsearch(snapshots[snapshot_index].stream_name,
+                              authorized_names, (size_t)camera_count,
+                              sizeof(*authorized_names),
+                              compare_snapshot_name_to_camera_name) != NULL;
         }
         if (!visible) continue;
         if (visible_count != snapshot_index) {
@@ -248,6 +280,7 @@ static int filter_authorized_stream_metrics(const http_request_t *req,
         visible_count++;
     }
 
+    free(authorized_names);
     free(cameras);
     *count = visible_count;
     return 0;
@@ -259,9 +292,6 @@ static int filter_authorized_stream_metrics(const http_request_t *req,
  */
 void handle_get_health(const http_request_t *req, http_response_t *res) {
     log_info("Handling GET /api/health request");
-
-    // Update last health check time
-    g_last_health_check = time(NULL);
 
     // Check for ?sparklines=true query parameter
     char sparklines_param[8] = {0};
@@ -321,18 +351,27 @@ void handle_get_health(const http_request_t *req, http_response_t *res) {
 
     // Stream health summary
     api_phase_timer_t phase = api_phase_begin(req, "runtime metrics snapshot");
-    int max_streams = metrics_get_max_streams();
+    user_t user = {0};
+    bool auth_enabled = g_config.web_auth_enabled;
+    bool can_read_metrics = !auth_enabled || (req && httpd_check_action_access(req, &user));
+    int max_streams = can_read_metrics ? metrics_get_max_streams() : 0;
     stream_metrics_t *snaps = NULL;
     int count = 0;
     if (max_streams > 0) {
         snaps = calloc((size_t)max_streams, sizeof(stream_metrics_t));
-        if (snaps) {
-            count = metrics_snapshot_all(snaps, max_streams);
+        if (!snaps) {
+            api_phase_end(&phase);
+            cJSON_Delete(health);
+            http_response_set_json_error(
+                res, 500, "Failed to allocate runtime metrics snapshot");
+            return;
         }
+        count = metrics_snapshot_all(snaps, max_streams);
     }
     api_phase_end(&phase);
     phase = api_phase_begin(req, "camera inventory authorization");
-    int authorization_result = filter_authorized_stream_metrics(req, snaps, &count);
+    int authorization_result = filter_authorized_stream_metrics(
+        auth_enabled ? &user : NULL, snaps, &count);
     api_phase_end(&phase);
     if (authorization_result != 0) {
         free(snaps);
@@ -461,15 +500,9 @@ void handle_get_health(const http_request_t *req, http_response_t *res) {
             ? difftime(now, (time_t)snaps[i].last_packet_ts) : 1e9;
         double frame_age = snaps[i].last_frame_ts > 0
             ? difftime(now, (time_t)snaps[i].last_frame_ts) : 1e9;
-        int expected_segment = snaps[i].expected_segment_duration > 0
-            ? snaps[i].expected_segment_duration : 30;
-        int recorder_window = expected_segment * 2 + 30;
-        if (recorder_window < 90) recorder_window = 90;
-        double segment_age = snaps[i].last_completed_segment_ts > 0
-            ? difftime(now, (time_t)snaps[i].last_completed_segment_ts) : 1e9;
         bool source_connected = packet_age <= STREAM_HEALTH_FRAME_TIMEOUT_DOWN;
         bool video_advancing = frame_age <= STREAM_HEALTH_FRAME_TIMEOUT_UP;
-        bool recorder_writing = segment_age <= recorder_window;
+        bool recorder_writing = metrics_has_recent_recording(&snaps[i], now);
         unified_detection_state_t detector_state =
             get_unified_detection_state(snaps[i].stream_name);
         bool detector_operating = video_advancing &&
@@ -638,11 +671,6 @@ static bool restart_web_server(void) {
     extern http_server_handle_t http_server;
     extern void http_server_stop(http_server_handle_t server);
 
-    if (!http_server) {
-        log_error("Cannot restart web server: no server handle available");
-        return false;
-    }
-
     // Check cooldown period
     time_t now = time(NULL);
     if (now - g_last_restart_attempt < RESTART_COOLDOWN_SECONDS) {
@@ -656,6 +684,13 @@ static bool restart_web_server(void) {
         return false;
     }
 
+    pthread_mutex_lock(&g_restart_mutex);
+    if (!g_health_thread_running || is_shutdown_initiated() ||
+        !g_server_needs_restart || !http_server || is_web_server_thread_running()) {
+        pthread_mutex_unlock(&g_restart_mutex);
+        return false;
+    }
+
     g_last_restart_attempt = now;
     g_restart_attempts++;
 
@@ -666,21 +701,32 @@ static bool restart_web_server(void) {
     // This is necessary because http_server_start() returns early if server->running is true
     log_info("Stopping web server before restart...");
     http_server_stop(http_server);
+    pthread_mutex_unlock(&g_restart_mutex);
 
     // Small delay to ensure resources are released
     usleep(500000);  // 500ms
 
+    // Stop may have revoked the restart while the listener was down.
+    // Keep the check and start together so cleanup cannot pass between them.
+    pthread_mutex_lock(&g_restart_mutex);
+    if (!g_health_thread_running || is_shutdown_initiated() || !g_server_needs_restart) {
+        pthread_mutex_unlock(&g_restart_mutex);
+        log_warn("Aborting web server restart: shutdown/stop requested during restart delay");
+        return false;
+    }
+
     // Now start the server again - this will create a new event loop thread
-    if (http_server_start(http_server) != 0) {
+    int result = http_server_start(http_server);
+    if (result == 0) g_server_needs_restart = false;
+    pthread_mutex_unlock(&g_restart_mutex);
+    if (result != 0) {
         log_error("Failed to restart web server");
         return false;
     }
 
     log_info("Web server restarted successfully");
-    g_restart_attempts = 0; // Reset on success
-    g_is_healthy = true;
-    g_failed_health_checks = 0;
-
+    // Only a successful probe confirms recovery and resets the failure
+    // counters. Starting the listener alone does not establish liveness.
     return true;
 }
 
@@ -736,18 +782,23 @@ static void *health_check_thread_func(void *arg) {
                 g_server_needs_restart = true;
             }
 
-            if (g_server_needs_restart) {
+            bool needs_restart = g_server_needs_restart;
+            if (event_loop_running) {
+                if (needs_restart) {
+                    log_warn("Restart requested but web event loop is still running; "
+                             "skipping in-process restart to avoid stopping a live listener");
+                } else if (g_failed_health_checks >= 2) {
+                    log_warn("Health endpoint remains slow but the web event loop is alive; "
+                             "leaving the listener intact and retrying without an in-process restart");
+                }
+            } else if (needs_restart) {
                 log_warn("Web server event-loop thread exited, attempting restart");
 
                 if (restart_web_server()) {
                     log_info("Web server restart succeeded");
-                    g_server_needs_restart = false;
                 } else {
                     log_error("Web server restart failed");
                 }
-            } else if (g_failed_health_checks >= 2) {
-                log_warn("Health endpoint remains slow but the web event loop is alive; "
-                         "leaving the listener intact and retrying without an in-process restart");
             }
         } else {
             // Reset restart attempts counter on successful health check
@@ -789,8 +840,12 @@ void init_health_check_system(void) {
         pthread_mutex_unlock(&g_health_lifecycle_mutex);
         return;
     }
-    g_start_time = time(NULL);
-    g_last_health_check = g_start_time;
+    // Publish the process baseline once under the lifecycle lock. A health
+    // worker restart must not reset uptime or race with concurrent readers.
+    if (!atomic_load(&g_start_time_monotonic_initialized) &&
+        clock_gettime(CLOCK_MONOTONIC, &g_start_time_monotonic) == 0) {
+        atomic_store(&g_start_time_monotonic_initialized, 1);
+    }
     g_is_healthy = true;
     g_failed_health_checks = 0;
     g_total_requests = 0;
@@ -861,6 +916,8 @@ void start_health_check_thread(void) {
 static void stop_health_thread_locked(void) {
     if (reap_health_thread_locked()) return;
 
+    // Revoke future restarts immediately, even when the worker is inside
+    // a listener operation. Its exit covers completion of that operation.
     g_health_thread_stopping = true;
     g_health_thread_running = false;
     if (g_health_wake_initialized) interruptible_sleep_wake(&g_health_wake);
@@ -869,8 +926,13 @@ static void stop_health_thread_locked(void) {
     // timeout so later cleanup/start can join it without overlapping workers.
     const int timeout_ms = 5000;
     const int poll_interval_ms = 50;
-    for (int elapsed_ms = 0; elapsed_ms < timeout_ms; elapsed_ms += poll_interval_ms) {
+    struct timespec start, now;
+    bool timed = clock_gettime(CLOCK_MONOTONIC, &start) == 0;
+    for (int waited = 0; waited < timeout_ms; waited += poll_interval_ms) {
         if (reap_health_thread_locked()) return;
+        if (timed && clock_gettime(CLOCK_MONOTONIC, &now) == 0 &&
+            (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000 >= timeout_ms)
+            break;
         usleep(poll_interval_ms * 1000);
     }
     if (!reap_health_thread_locked())
@@ -887,7 +949,13 @@ void stop_health_check_thread(void) {
 void cleanup_health_check_system(void) {
     pthread_mutex_lock(&g_health_lifecycle_mutex);
     stop_health_thread_locked();
-    if (!g_health_thread_created) {
+    if (g_health_thread_created) {
+        // The owner can destroy http_server immediately after cleanup.
+        // Drain only an already-started listener operation, never a stuck
+        // health probe. A later restart attempt sees running == false.
+        pthread_mutex_lock(&g_restart_mutex);
+        pthread_mutex_unlock(&g_restart_mutex);
+    } else {
         g_is_healthy = false;
         g_failed_health_checks = 0;
         g_server_needs_restart = false;
@@ -947,7 +1015,9 @@ bool check_server_restart_needed(void) {
  * @brief Mark the server as needing restart
  */
 void mark_server_for_restart(void) {
+    pthread_mutex_lock(&g_restart_mutex);
     g_server_needs_restart = true;
+    pthread_mutex_unlock(&g_restart_mutex);
     log_warn("Web server marked for restart");
 }
 
@@ -955,6 +1025,8 @@ void mark_server_for_restart(void) {
  * @brief Reset the restart flag after successful restart
  */
 void reset_server_restart_flag(void) {
+    pthread_mutex_lock(&g_restart_mutex);
     g_server_needs_restart = false;
     g_restart_attempts = 0;
+    pthread_mutex_unlock(&g_restart_mutex);
 }

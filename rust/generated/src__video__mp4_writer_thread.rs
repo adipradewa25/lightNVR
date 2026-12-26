@@ -6,6 +6,7 @@ unsafe extern "C" {
     pub type AVIAMFMixPresentation;
     pub type AVIAMFAudioElement;
     pub type AVCodecTag;
+    pub type audio_transcoder;
     unsafe fn usleep(__useconds: __useconds_t) -> ::core::ffi::c_int;
     unsafe fn time(__timer: *mut time_t) -> time_t;
     unsafe fn clock_gettime(__clock_id: clockid_t, __tp: *mut timespec) -> ::core::ffi::c_int;
@@ -40,6 +41,18 @@ unsafe extern "C" {
     unsafe fn av_packet_unref(pkt: *mut AVPacket);
     unsafe fn avio_flush(s: *mut AVIOContext);
     unsafe fn avformat_close_input(s: *mut *mut AVFormatContext);
+    unsafe fn av_url_split(
+        proto: *mut ::core::ffi::c_char,
+        proto_size: ::core::ffi::c_int,
+        authorization: *mut ::core::ffi::c_char,
+        authorization_size: ::core::ffi::c_int,
+        hostname: *mut ::core::ffi::c_char,
+        hostname_size: ::core::ffi::c_int,
+        port_ptr: *mut ::core::ffi::c_int,
+        path: *mut ::core::ffi::c_char,
+        path_size: ::core::ffi::c_int,
+        url: *const ::core::ffi::c_char,
+    );
     unsafe fn avcodec_descriptor_get(id: AVCodecID) -> *const AVCodecDescriptor;
     unsafe fn av_usleep(usec: ::core::ffi::c_uint) -> ::core::ffi::c_int;
     unsafe fn _log_message_ctx(
@@ -141,23 +154,37 @@ unsafe extern "C" {
         stream_name: *const ::core::ffi::c_char,
     ) -> bool;
     unsafe fn go2rtc_integration_report_proxy_open_failure(stream_name: *const ::core::ffi::c_char);
+    unsafe fn memmove(
+        __dest: *mut ::core::ffi::c_void,
+        __src: *const ::core::ffi::c_void,
+        __n: size_t,
+    ) -> *mut ::core::ffi::c_void;
     unsafe fn memset(
         __s: *mut ::core::ffi::c_void,
         __c: ::core::ffi::c_int,
         __n: size_t,
     ) -> *mut ::core::ffi::c_void;
+    unsafe fn memcmp(
+        __s1: *const ::core::ffi::c_void,
+        __s2: *const ::core::ffi::c_void,
+        __n: size_t,
+    ) -> ::core::ffi::c_int;
     unsafe fn strcmp(
         __s1: *const ::core::ffi::c_char,
         __s2: *const ::core::ffi::c_char,
     ) -> ::core::ffi::c_int;
+    unsafe fn strchr(
+        __s: *const ::core::ffi::c_char,
+        __c: ::core::ffi::c_int,
+    ) -> *mut ::core::ffi::c_char;
     unsafe fn strrchr(
         __s: *const ::core::ffi::c_char,
         __c: ::core::ffi::c_int,
     ) -> *mut ::core::ffi::c_char;
-    unsafe fn strstr(
-        __haystack: *const ::core::ffi::c_char,
-        __needle: *const ::core::ffi::c_char,
-    ) -> *mut ::core::ffi::c_char;
+    unsafe fn strcspn(
+        __s: *const ::core::ffi::c_char,
+        __reject: *const ::core::ffi::c_char,
+    ) -> ::core::ffi::c_ulong;
     unsafe fn strlen(__s: *const ::core::ffi::c_char) -> size_t;
     unsafe fn strerror(__errnum: ::core::ffi::c_int) -> *mut ::core::ffi::c_char;
     unsafe fn calloc(__nmemb: size_t, __size: size_t) -> *mut ::core::ffi::c_void;
@@ -1816,6 +1843,7 @@ pub struct config_t {
     pub mqtt_ha_snapshot_interval: ::core::ffi::c_int,
     pub health: system_health_policy_settings_t,
     pub detection_engine: detection_engine_config_t,
+    pub playback_detection_limit: ::core::ffi::c_int,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
@@ -1945,6 +1973,8 @@ pub struct mp4_audio_state_t {
     pub initialized: ::core::ffi::c_int,
     pub time_base: AVRational,
     pub frame_size: ::core::ffi::c_int,
+    pub transcoder: *mut audio_transcoder,
+    pub voice_enhancement: bool,
     pub mutex: pthread_mutex_t,
 }
 #[derive(Copy, Clone)]
@@ -2228,6 +2258,112 @@ unsafe extern "C" fn update_recording_video_params(
         }
     }
 }
+unsafe extern "C" fn reset_recording_input(mut ctx: *mut mp4_writer_thread_t) {
+    avformat_close_input(&raw mut (*ctx).input_ctx);
+    av_packet_free(&raw mut (*ctx).segment_info.pending_video_keyframe);
+    cleanup_audio_transcoder(&raw mut (*(*ctx).writer).stream_name as *mut ::core::ffi::c_char);
+    (*ctx).video_params_detected = r#false != 0;
+    memset(
+        &raw mut (*ctx).segment_info.fps_measurement as *mut ::core::ffi::c_void,
+        0 as ::core::ffi::c_int,
+        ::core::mem::size_of::<stream_frame_rate_measurement_t>(),
+    );
+}
+unsafe extern "C" fn is_recording_proxy_url(mut url: *const ::core::ffi::c_char) -> bool {
+    let mut host: [::core::ffi::c_char; 256] = [0; 256];
+    let mut port: ::core::ffi::c_int = 0;
+    av_url_split(
+        ::core::ptr::null_mut::<::core::ffi::c_char>(),
+        0 as ::core::ffi::c_int,
+        ::core::ptr::null_mut::<::core::ffi::c_char>(),
+        0 as ::core::ffi::c_int,
+        &raw mut host as *mut ::core::ffi::c_char,
+        ::core::mem::size_of::<[::core::ffi::c_char; 256]>() as ::core::ffi::c_int,
+        &raw mut port,
+        ::core::ptr::null_mut::<::core::ffi::c_char>(),
+        0 as ::core::ffi::c_int,
+        url,
+    );
+    return port > 0 as ::core::ffi::c_int
+        && (strcmp(
+            &raw mut host as *mut ::core::ffi::c_char,
+            b"localhost\0".as_ptr() as *const ::core::ffi::c_char,
+        ) == 0 as ::core::ffi::c_int
+            || strcmp(
+                &raw mut host as *mut ::core::ffi::c_char,
+                b"127.0.0.1\0".as_ptr() as *const ::core::ffi::c_char,
+            ) == 0 as ::core::ffi::c_int);
+}
+unsafe extern "C" fn update_video_selector(
+    mut url: *mut ::core::ffi::c_char,
+    mut capacity: size_t,
+    mut has_audio: bool,
+) {
+    let mut query: *mut ::core::ffi::c_char = strchr(url, '?' as ::core::ffi::c_int);
+    if !query.is_null() {
+        let mut out: *mut ::core::ffi::c_char = query;
+        let mut token: *mut ::core::ffi::c_char = query.offset(1 as ::core::ffi::c_int as isize);
+        loop {
+            let mut len: size_t =
+                strcspn(token, b"&\0".as_ptr() as *const ::core::ffi::c_char) as size_t;
+            let mut next: *mut ::core::ffi::c_char =
+                if *token.offset(len as isize) as ::core::ffi::c_int != 0 {
+                    token
+                        .offset(len as isize)
+                        .offset(1 as ::core::ffi::c_int as isize)
+                } else {
+                    ::core::ptr::null_mut::<::core::ffi::c_char>()
+                };
+            if len == 5 as size_t
+                && memcmp(
+                    token as *const ::core::ffi::c_void,
+                    b"video\0".as_ptr() as *const ::core::ffi::c_char as *const ::core::ffi::c_void,
+                    5 as size_t,
+                ) == 0 as ::core::ffi::c_int
+            {
+                if !has_audio {
+                    return;
+                }
+            } else if has_audio {
+                *out = (if out == query {
+                    '?' as ::core::ffi::c_int
+                } else {
+                    '&' as ::core::ffi::c_int
+                }) as ::core::ffi::c_char;
+                out = out.offset(1);
+                memmove(
+                    out as *mut ::core::ffi::c_void,
+                    token as *const ::core::ffi::c_void,
+                    len,
+                );
+                out = out.offset(len as isize);
+            }
+            if next.is_null() {
+                break;
+            }
+            token = next;
+        }
+        if has_audio {
+            *out = '\0' as ::core::ffi::c_char;
+        }
+    }
+    if !has_audio {
+        let mut len_0: size_t = strlen(url);
+        let mut suffix: *const ::core::ffi::c_char = if query.is_null() {
+            b"?video\0".as_ptr() as *const ::core::ffi::c_char
+        } else if *query.offset(1isize) as ::core::ffi::c_int == '\0' as ::core::ffi::c_int
+            || *url.offset(len_0.wrapping_sub(1 as size_t) as isize) as ::core::ffi::c_int
+                == '&' as ::core::ffi::c_int
+        {
+            b"video\0".as_ptr() as *const ::core::ffi::c_char
+        } else {
+            b"&video\0".as_ptr() as *const ::core::ffi::c_char
+        };
+        if len_0.wrapping_add(strlen(suffix)) < capacity {
+            safe_strcat(url, suffix, capacity);
+        }
+    }
+}
 unsafe extern "C" fn mp4_writer_rtsp_thread(
     mut arg: *mut ::core::ffi::c_void,
 ) -> *mut ::core::ffi::c_void {
@@ -2359,36 +2495,8 @@ unsafe extern "C" fn mp4_writer_rtsp_thread(
                                 .as_ptr() as *const ::core::ffi::c_char,
                             &raw mut stream_name as *mut ::core::ffi::c_char,
                         );
-                        if !(*thread_ctx).input_ctx.is_null() {
-                            avformat_close_input(&raw mut (*thread_ctx).input_ctx);
-                            (*thread_ctx).input_ctx = ::core::ptr::null_mut::<AVFormatContext>();
-                        }
-                        cleanup_audio_transcoder(&raw mut stream_name as *mut ::core::ffi::c_char);
-                        if !(*thread_ctx).segment_info.pending_video_keyframe.is_null() {
-                            av_packet_unref((*thread_ctx).segment_info.pending_video_keyframe);
-                            av_packet_free(
-                                &raw mut (*thread_ctx).segment_info.pending_video_keyframe,
-                            );
-                            (*thread_ctx).segment_info.pending_video_keyframe =
-                                ::core::ptr::null_mut::<AVPacket>();
-                            _log_message_ctx(
-                                log_level_t::LOG_LEVEL_DEBUG,
-                                LOG_COMPONENT,
-                                _log_stream_name,
-                                b"Cleared pending keyframe due to forced reconnect for stream %s\0"
-                                    .as_ptr()
-                                    as *const ::core::ffi::c_char,
-                                &raw mut stream_name as *mut ::core::ffi::c_char,
-                            );
-                        }
+                        reset_recording_input(thread_ctx);
                         (*thread_ctx).retry_count = 0 as ::core::ffi::c_int;
-                        (*thread_ctx).video_params_detected = r#false != 0;
-                        memset(
-                            &raw mut (*thread_ctx).segment_info.fps_measurement
-                                as *mut ::core::ffi::c_void,
-                            0 as ::core::ffi::c_int,
-                            ::core::mem::size_of::<stream_frame_rate_measurement_t>(),
-                        );
                         let mut wait_i: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
                         while wait_i < 6 as ::core::ffi::c_int {
                             if is_shutdown_initiated() as ::core::ffi::c_int != 0
@@ -2522,10 +2630,6 @@ unsafe extern "C" fn mp4_writer_rtsp_thread(
                                 );
                             }
                         }
-                        set_audio_voice_enhancement(
-                            &raw mut stream_name as *mut ::core::ffi::c_char,
-                            db_stream_config.audio_voice_enhancement,
-                        );
                         let mut has_audio: ::core::ffi::c_int =
                             if db_stream_config.record_audio as ::core::ffi::c_int != 0
                                 && !g_config.audio_disabled
@@ -2554,90 +2658,27 @@ unsafe extern "C" fn mp4_writer_rtsp_thread(
                                 },
                             );
                             (*(*thread_ctx).writer).has_audio = has_audio;
-                            let mut video_suffix: *const ::core::ffi::c_char =
-                                b"?video\0".as_ptr() as *const ::core::ffi::c_char;
-                            let mut url_len: size_t =
-                                strlen(&raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char);
-                            let mut suffix_len: size_t = strlen(video_suffix);
-                            let mut ends_with_video: bool = url_len > suffix_len
-                                && strcmp(
-                                    (&raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char)
-                                        .offset(url_len as isize)
-                                        .offset(-(suffix_len as isize)),
-                                    video_suffix,
-                                ) == 0 as ::core::ffi::c_int;
-                            if has_audio != 0 && ends_with_video as ::core::ffi::c_int != 0 {
-                                (*thread_ctx).rtsp_url[url_len.wrapping_sub(suffix_len)] =
-                                    '\0' as ::core::ffi::c_char;
-                                _log_message_ctx(
-                                    log_level_t::LOG_LEVEL_INFO,
-                                    LOG_COMPONENT,
-                                    _log_stream_name,
-                                    b"Removed ?video suffix from RTSP URL for stream %s (audio now enabled)\0"
-                                        .as_ptr() as *const ::core::ffi::c_char,
-                                    &raw mut stream_name as *mut ::core::ffi::c_char,
-                                );
-                            } else if has_audio == 0
-                                && !ends_with_video
-                                && (!strstr(
+                            if go2rtc_integration_is_using_go2rtc_for_recording(
+                                &raw mut stream_name as *mut ::core::ffi::c_char,
+                            ) as ::core::ffi::c_int
+                                != 0
+                                && is_recording_proxy_url(
                                     &raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char,
-                                    b"localhost\0".as_ptr() as *const ::core::ffi::c_char,
-                                )
-                                .is_null()
-                                    || !strstr(
-                                        &raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char,
-                                        b"127.0.0.1\0".as_ptr() as *const ::core::ffi::c_char,
-                                    )
-                                    .is_null())
+                                ) as ::core::ffi::c_int
+                                    != 0
                             {
-                                if url_len.wrapping_add(suffix_len)
-                                    < ::core::mem::size_of::<[::core::ffi::c_char; 512]>()
-                                {
-                                    safe_strcat(
-                                        &raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char,
-                                        video_suffix,
-                                        ::core::mem::size_of::<[::core::ffi::c_char; 512]>(),
-                                    );
-                                    _log_message_ctx(
-                                        log_level_t::LOG_LEVEL_INFO,
-                                        LOG_COMPONENT,
-                                        _log_stream_name,
-                                        b"Appended ?video suffix to RTSP URL for stream %s (audio now disabled)\0"
-                                            .as_ptr() as *const ::core::ffi::c_char,
-                                        &raw mut stream_name as *mut ::core::ffi::c_char,
-                                    );
-                                }
-                            }
-                            if !(*thread_ctx).input_ctx.is_null() {
-                                avformat_close_input(&raw mut (*thread_ctx).input_ctx);
-                                (*thread_ctx).input_ctx =
-                                    ::core::ptr::null_mut::<AVFormatContext>();
-                                _log_message_ctx(
-                                    log_level_t::LOG_LEVEL_INFO,
-                                    LOG_COMPONENT,
-                                    _log_stream_name,
-                                    b"Closed RTSP connection for stream %s to apply audio setting change on next segment\0"
-                                        .as_ptr() as *const ::core::ffi::c_char,
-                                    &raw mut stream_name as *mut ::core::ffi::c_char,
+                                update_video_selector(
+                                    &raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char,
+                                    ::core::mem::size_of::<[::core::ffi::c_char; 512]>(),
+                                    has_audio != 0,
                                 );
                             }
-                            if !(*thread_ctx).segment_info.pending_video_keyframe.is_null() {
-                                av_packet_unref((*thread_ctx).segment_info.pending_video_keyframe);
-                                av_packet_free(
-                                    &raw mut (*thread_ctx).segment_info.pending_video_keyframe,
-                                );
-                                (*thread_ctx).segment_info.pending_video_keyframe =
-                                    ::core::ptr::null_mut::<AVPacket>();
-                                _log_message_ctx(
-                                    log_level_t::LOG_LEVEL_DEBUG,
-                                    LOG_COMPONENT,
-                                    _log_stream_name,
-                                    b"Cleared pending keyframe for stream %s due to audio setting change\0"
-                                        .as_ptr() as *const ::core::ffi::c_char,
-                                    &raw mut stream_name as *mut ::core::ffi::c_char,
-                                );
-                            }
+                            reset_recording_input(thread_ctx);
                         }
+                        set_audio_voice_enhancement(
+                            &raw mut stream_name as *mut ::core::ffi::c_char,
+                            db_stream_config.audio_voice_enhancement,
+                        );
                     }
                     if segment_duration > 0 as ::core::ffi::c_int
                         || segment_attempted as ::core::ffi::c_int != 0
@@ -2884,6 +2925,7 @@ unsafe extern "C" fn mp4_writer_rtsp_thread(
                             &raw mut stream_name as *mut ::core::ffi::c_char,
                         );
                         trigger_storage_cleanup(r#true != 0);
+                        reset_recording_input(thread_ctx);
                         let mut w: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
                         while w < 30 as ::core::ffi::c_int
                             && (*thread_ctx).running != 0
@@ -3058,6 +3100,9 @@ unsafe extern "C" fn mp4_writer_rtsp_thread(
                                 0 as ::core::ffi::c_int,
                                 ::core::mem::size_of::<stream_frame_rate_measurement_t>(),
                             );
+                            cleanup_audio_transcoder(
+                                &raw mut stream_name as *mut ::core::ffi::c_char,
+                            );
                             if ret == AVERROR_HTTP_NOT_FOUND
                                 && go2rtc_integration_is_using_go2rtc_for_recording(
                                     &raw mut stream_name as *mut ::core::ffi::c_char,
@@ -3227,6 +3272,7 @@ unsafe extern "C" fn mp4_writer_rtsp_thread(
             }
         }
     }
+    cleanup_audio_transcoder(&raw mut stream_name as *mut ::core::ffi::c_char);
     _log_message_ctx(
         log_level_t::LOG_LEVEL_INFO,
         LOG_COMPONENT,

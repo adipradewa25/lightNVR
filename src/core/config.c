@@ -532,8 +532,8 @@ void load_default_config(config_t *config) {
     }
     
     // General settings
-    safe_strcpy(config->pid_file, "/var/run/lightnvr.pid", MAX_PATH_LENGTH, 0);
-    safe_strcpy(config->log_file, "/var/log/lightnvr.log", MAX_PATH_LENGTH, 0);
+    safe_strcpy(config->pid_file, "/var/run/lightnvr/lightnvr.pid", MAX_PATH_LENGTH, 0);
+    safe_strcpy(config->log_file, "/var/log/lightnvr/lightnvr.log", MAX_PATH_LENGTH, 0);
     config->log_level = LOG_LEVEL_INFO;
 
     // Syslog settings
@@ -583,6 +583,7 @@ void load_default_config(config_t *config) {
     config->default_detection_threshold = 50;  // 50% confidence threshold
     config->default_pre_detection_buffer = 5;   // 5 seconds before detection
     config->default_post_detection_buffer = 10; // 10 seconds after detection
+    config->playback_detection_limit = DEFAULT_PLAYBACK_DETECTION_LIMIT;
     config->detection_grace_period = 2;         // 2 seconds grace before post-buffer
     safe_strcpy(config->default_playback_transport, "auto",
                 sizeof(config->default_playback_transport), 0);
@@ -1176,6 +1177,9 @@ static int config_ini_handler(void* user, const char* section, const char* name,
     else if (strcmp(section, "detection") == 0) {
         if (strcmp(name, "grace_period") == 0) {
             config_set_detection_grace_period(config, safe_atoi(value, 0));
+        } else if (strcmp(name, "playback_limit") == 0) {
+            int limit = safe_atoi(value, DEFAULT_PLAYBACK_DETECTION_LIMIT);
+            config->playback_detection_limit = limit < 0 ? DEFAULT_PLAYBACK_DETECTION_LIMIT : limit;
         }
     }
     // Database settings
@@ -2961,6 +2965,8 @@ static int save_config_snapshot(const config_t *config, const char *path) {
 
     // Write general detection behaviour settings (apply to all backends)
     fprintf(file, "[detection]\n");
+    fprintf(file, "playback_limit = %d  ; Rows per playback query (0 = unlimited)\n",
+            config->playback_detection_limit);
     fprintf(file, "grace_period = %d  ; Seconds after last detection before entering post-buffer (0-60, default: 2)\n\n",
             config->detection_grace_period);
 

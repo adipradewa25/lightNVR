@@ -147,16 +147,33 @@ static void record_and_check_boundary(int expected_camera_seconds,
     TEST_ASSERT_EQUAL_INT(0, avformat_open_input(
         &recorded, output_path, NULL, NULL));
     int video_packets = 0;
+    int64_t first_video_dts = AV_NOPTS_VALUE;
+    int64_t last_video_dts = AV_NOPTS_VALUE;
+    int64_t frame_step = av_rescale_q(1, (AVRational){1, 24},
+                                      recorded->streams[0]->time_base);
     while (av_read_frame(recorded, packet) >= 0) {
         if (packet->stream_index == 0) {
-            if (video_packets == 0)
+            if (video_packets == 0) {
                 TEST_ASSERT_TRUE(packet->flags & AV_PKT_FLAG_KEY);
+                first_video_dts = packet->dts;
+            } else {
+                TEST_ASSERT_EQUAL_INT64(last_video_dts + frame_step, packet->dts);
+            }
+            last_video_dts = packet->dts;
             ++video_packets;
         }
         av_packet_unref(packet);
     }
     /* Both files include the boundary keyframe; no intermediate frames vanish. */
     TEST_ASSERT_EQUAL_INT(expected_segment_seconds * 24 + 1, video_packets);
+    /* FFmpeg may normalize the recorder's one-input-tick continuity offset
+     * to zero or preserve it. The span must be exact in either case. */
+    int64_t offset = av_rescale_q(1, input->streams[0]->time_base,
+                                  recorded->streams[0]->time_base);
+    TEST_ASSERT_TRUE(first_video_dts == 0 || first_video_dts == offset);
+    TEST_ASSERT_EQUAL_INT64(av_rescale_q(
+        expected_segment_seconds * 24, (AVRational){1, 24},
+        recorded->streams[0]->time_base), last_video_dts - first_video_dts);
     av_packet_free(&packet);
     avformat_close_input(&recorded);
 }
@@ -271,8 +288,20 @@ void test_both_writers_refuse_existing_footage(void) {
     assert_existing_footage();
 }
 
+static void test_writer_extracts_output_directory(void) {
+    const char *paths[] = {"clip.mp4", "/clip.mp4", "/video/clip.mp4"};
+    const char *dirs[] = {".", "/", "/video"};
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+        mp4_writer_t *writer = mp4_writer_create(paths[i], "directory-test");
+        TEST_ASSERT_NOT_NULL(writer);
+        TEST_ASSERT_EQUAL_STRING(dirs[i], writer->output_dir);
+        TEST_ASSERT_EQUAL_INT(0, mp4_writer_close(writer));
+    }
+}
+
 int main(void) {
     UNITY_BEGIN();
+    RUN_TEST(test_writer_extracts_output_directory);
     RUN_TEST(test_both_writers_refuse_existing_footage);
     RUN_TEST(test_keyframe_at_duration_closes_current_segment_and_starts_next);
     RUN_TEST(test_non_keyframe_at_duration_waits_for_next_keyframe);

@@ -195,6 +195,8 @@ add_layer3_test(test_onvif_poll_recovery)
 add_layer3_test(test_health_thread_lifecycle CI_UNIT CI_SANITIZER)
 set_tests_properties(test_health_thread_lifecycle PROPERTIES TIMEOUT 20)
 target_link_options(test_health_thread_lifecycle PRIVATE
+    "-Wl,--wrap=pthread_cond_timedwait"
+    "-Wl,--wrap=interruptible_sleep_wait"
     "-Wl,--wrap=pthread_create" "-Wl,--wrap=pthread_join" "-Wl,--wrap=usleep"
     "-Wl,--wrap=curl_easy_perform" "-Wl,--wrap=is_shutdown_initiated"
     "-Wl,--wrap=http_server_start" "-Wl,--wrap=http_server_stop"
@@ -251,7 +253,8 @@ add_layer2_test(test_db_streams CI_UNIT CI_SANITIZER)
 add_layer2_test(test_db_detection_engines)
 add_layer2_test(test_db_lpr_reads)
 add_layer2_test(test_api_handlers_lpr)
-add_layer2_test(test_api_handlers_detection_engines)
+add_layer2_test(test_api_handlers_detection_engines CI_UNIT CI_SANITIZER)
+target_link_options(test_api_handlers_detection_engines PRIVATE "-Wl,--wrap=httpd_authorize_stream_action_with_context")
 add_layer2_test(test_db_onvif_discovery_inventory)
 add_layer2_test(test_db_locations)
 add_layer2_test(test_api_handlers_locations)
@@ -533,6 +536,8 @@ add_layer3_test(test_faac_encoder CI_UNIT CI_SANITIZER)
 add_layer3_test(test_audio_transcoder CI_UNIT CI_SANITIZER)
 add_layer3_test(test_mp4_forced_reconnect CI_UNIT)
 target_link_options(test_mp4_forced_reconnect PRIVATE
+    "-Wl,--wrap=go2rtc_integration_is_using_go2rtc_for_recording"
+    "-Wl,--wrap=trigger_storage_cleanup"
     "-Wl,--wrap=record_segment" "-Wl,--wrap=av_usleep"
     "-Wl,--wrap=get_stream_config_by_name" "-Wl,--wrap=storage_should_pause_recording"
     "-Wl,--wrap=prepare_placed_mp4_recording_path")
@@ -640,13 +645,24 @@ target_compile_definitions(test_detection_io_recovery PRIVATE
     TEST_RECORDING_PATH="${CMAKE_SOURCE_DIR}/tests/integration/fixtures/recording.mp4"
 )
 target_link_options(test_detection_io_recovery PRIVATE
+    "-Wl,--wrap=av_usleep"
+    "-Wl,--wrap=avcodec_send_packet"
     "-Wl,--wrap=avformat_open_input" "-Wl,--wrap=avformat_find_stream_info"
     "-Wl,--wrap=av_read_frame" "-Wl,--wrap=av_gettime_relative"
     "-Wl,--wrap=_log_message_ctx"
 )
 set_tests_properties(test_detection_io_recovery PROPERTIES TIMEOUT 30)
+add_layer3_test(test_detection_startup CI_UNIT CI_SANITIZER)
+target_link_options(test_detection_startup PRIVATE
+    -Wl,--wrap=start_unified_detection_thread
+    -Wl,--wrap=get_streaming_config
+    -Wl,--wrap=is_recording_scheduled
+    -Wl,--wrap=get_recording_state)
+
 add_layer3_test(test_udt_recording CI_UNIT CI_SANITIZER)
 target_link_options(test_udt_recording PRIVATE
+    "-Wl,--wrap=pthread_create"
+    "-Wl,--wrap=mp4_writer_write_packet"
     "-Wl,--wrap=lightnvr_uuid_generate_v4"
     "-Wl,--wrap=recording_file_open"
     "-Wl,--wrap=go2rtc_stream_get_rtsp_url"

@@ -6,6 +6,7 @@ unsafe extern "C" {
     pub type AVIAMFMixPresentation;
     pub type AVIAMFAudioElement;
     pub type AVCodecTag;
+    pub type audio_transcoder;
     unsafe fn time(__timer: *mut time_t) -> time_t;
     unsafe fn av_packet_alloc() -> *mut AVPacket;
     unsafe fn av_packet_free(pkt: *mut *mut AVPacket);
@@ -23,8 +24,8 @@ unsafe extern "C" {
         input_stream: *const AVStream,
     ) -> ::core::ffi::c_int;
     unsafe fn is_pcm_codec(codec_id: AVCodecID) -> bool;
-    unsafe fn transcode_audio_packet(
-        stream_name: *const ::core::ffi::c_char,
+    unsafe fn mp4_writer_transcode_audio(
+        writer: *mut mp4_writer_t,
         in_pkt: *const AVPacket,
         out_pkt: *mut AVPacket,
         input_stream: *const AVStream,
@@ -1599,6 +1600,7 @@ pub struct config_t {
     pub mqtt_ha_snapshot_interval: ::core::ffi::c_int,
     pub health: system_health_policy_settings_t,
     pub detection_engine: detection_engine_config_t,
+    pub playback_detection_limit: ::core::ffi::c_int,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
@@ -1721,6 +1723,8 @@ pub struct mp4_audio_state_t {
     pub initialized: ::core::ffi::c_int,
     pub time_base: AVRational,
     pub frame_size: ::core::ffi::c_int,
+    pub transcoder: *mut audio_transcoder,
+    pub voice_enhancement: bool,
     pub mutex: pthread_mutex_t,
 }
 pub const LOG_COMPONENT: *const ::core::ffi::c_char = NULL as *const ::core::ffi::c_char;
@@ -1833,12 +1837,8 @@ pub unsafe extern "C" fn mp4_writer_write_packet(
                 );
                 return -1 as ::core::ffi::c_int;
             }
-            let mut ret: ::core::ffi::c_int = transcode_audio_packet(
-                &raw mut (*writer).stream_name as *mut ::core::ffi::c_char,
-                in_pkt,
-                transcoded_pkt,
-                input_stream,
-            );
+            let mut ret: ::core::ffi::c_int =
+                mp4_writer_transcode_audio(writer, in_pkt, transcoded_pkt, input_stream);
             if ret < 0 as ::core::ffi::c_int {
                 _log_message_ctx(
                     log_level_t::LOG_LEVEL_ERROR,
@@ -1858,8 +1858,8 @@ pub unsafe extern "C" fn mp4_writer_write_packet(
                 if ret < 0 as ::core::ffi::c_int {
                     break;
                 }
-                ret = transcode_audio_packet(
-                    &raw mut (*writer).stream_name as *mut ::core::ffi::c_char,
+                ret = mp4_writer_transcode_audio(
+                    writer,
                     ::core::ptr::null::<AVPacket>(),
                     transcoded_pkt,
                     input_stream,

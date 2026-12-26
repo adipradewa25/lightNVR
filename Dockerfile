@@ -2,12 +2,12 @@
 # Stage 1: Build image
 ARG DEBIAN_SUITE=sid
 ARG SQLITE_YEAR=2026
-ARG SQLITE_AUTOCONF_VERSION=3540100
-ARG SQLITE_TARBALL_SHA256=926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e
+ARG SQLITE_AUTOCONF_VERSION=3550000
+ARG SQLITE_TARBALL_SHA256=1d9c4569215c99f8e8e1c4a8aa405a89105de45bb1ce010a6bfba9dfa74049e8
 ARG LIBUV_VERSION=1.53.0
 ARG LIBUV_TARBALL_SHA256=279f3f67a24bb9921fe999ca6cd5e332fade8d515873ef9ba054b70e70a31d9e
-ARG LLHTTP_VERSION=9.4.4
-ARG LLHTTP_TARBALL_SHA256=5600adb1498f82a9c719b8eb19310021737388e0d92362a6d47be532710d3c96
+ARG LLHTTP_VERSION=9.5.0
+ARG LLHTTP_TARBALL_SHA256=956d68fbe263eecd774aadc4e8880fdb380526f712745ab4ee1402d251a3b362
 ARG NODE_MAJOR=26
 ARG DEB_BUILD=false
 
@@ -39,10 +39,13 @@ RUN mkdir -p /opt/sysroot-export && \
         apt-get install -y --no-install-recommends \
           libuv1-dev libsqlite3-dev libllhttp-dev sqlite3; \
       fi && \
-      for d in usr lib lib32 lib64 etc; do \
-        if [ -e "/$d" ]; then cp -a "/$d" /opt/sysroot-export/; fi; \
-      done && \
-      mkdir -p /opt/sysroot-export/var/lib && \
+      mkdir -p /opt/sysroot-export/usr /opt/sysroot-export/var/lib && \
+      if [ -e /usr/include ]; then cp -a /usr/include /opt/sysroot-export/usr/; fi && \
+      if [ -e /usr/lib ]; then cp -a /usr/lib /opt/sysroot-export/usr/; fi && \
+      if [ -e /lib ]; then cp -a /lib /opt/sysroot-export/; fi && \
+      if [ -e /lib32 ]; then cp -a /lib32 /opt/sysroot-export/; fi && \
+      if [ -e /lib64 ]; then cp -a /lib64 /opt/sysroot-export/; fi && \
+      if [ -e /usr/bin/sqlite3 ]; then mkdir -p /opt/sysroot-export/usr/bin && cp -a /usr/bin/sqlite3 /opt/sysroot-export/usr/bin/; fi && \
       cp -a /var/lib/dpkg /opt/sysroot-export/var/lib/ && \
       rm -rf /var/lib/apt/lists/*; \
     fi
@@ -71,7 +74,7 @@ COPY --from=target-sysroot /opt/sysroot-export/ /opt/target-sysroot/
 # Install build dependencies including Node.js and target FFmpeg dev libraries.
 # Node.js comes from NodeSource so every Debian suite uses the Node 26 LTS
 # baseline used by the web toolchain.
-# sid ships Go 1.26+/FFmpeg 9.x; trixie ships Go 1.24+/FFmpeg 7.x.
+# The builder and runtime both require FFmpeg 9.x.
 #
 # ARMv7 is cross-compiled on the x86_64 runner. Compiling LiteRT/XNNPACK under
 # QEMU accounted for nearly three hours of each release; the target sysroot
@@ -254,6 +257,14 @@ RUN if [ "$TARGETARCH/$TARGETVARIANT" = "arm/v7" ]; then \
       /opt/host-tools/bin/flatc --version; \
     fi
 
+# Fetch LiteRT's pinned TensorFlow headers before copying application sources.
+# Each retry reuses only files that pass the upstream SHA-256 checks.
+RUN cd /tmp/tflite-cmake && \
+    for delay in 0 2 5 10; do \
+      sleep "$delay"; \
+      cmake -P modules/Findtensorflow_headers.cmake && exit 0; \
+    done; exit 1
+
 # Copy current directory contents into container
 WORKDIR /opt
 COPY . .
@@ -337,8 +348,9 @@ RUN --mount=type=secret,id=sentry_auth_token,env=SENTRY_AUTH_TOKEN echo "Buildin
 # Clean any existing build files and build the application with go2rtc support
 RUN mkdir -p /etc/lightnvr /var/lib/lightnvr/data /var/log/lightnvr /var/run/lightnvr && \
     chmod -R 777 /var/lib/lightnvr /var/log/lightnvr /var/run/lightnvr && \
-    # Clean any existing build files
-    rm -rf build/ && \
+    # Seed LiteRT's download directory. Configure rechecks every hash.
+    rm -rf build/ && mkdir -p build/Release && \
+    cp -R /tmp/tflite-cmake/tensorflow_headers build/Release/ && \
     # Determine architecture-specific pkgconfig path
     case "$TARGETARCH/$TARGETVARIANT" in \
         amd64/) PKG_CONFIG_ARCH_PATH="/usr/lib/x86_64-linux-gnu/pkgconfig"; PKG_CONFIG_SYSROOT=""; TOOLCHAIN_FILE="" ;; \
@@ -414,13 +426,12 @@ ARG SQLITE_AUTOCONF_VERSION
 ENV DEBIAN_FRONTEND=noninteractive
 
 # Install only necessary runtime dependencies
-# ffmpeg pulls the correct versioned libavcodec/libavformat/libavutil/libswscale
-# for the target suite (e.g. libavcodec63 on sid, libavcodec61 on trixie)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     libcurl4t64 libmbedtls21 libmbedcrypto16 procps curl ca-certificates \
     libmosquitto1 \
     libyaml-0-2 tzdata sqlite3 && \
+    ffmpeg -version | grep -E '^ffmpeg version 9[.]' && \
     rm -rf /var/lib/apt/lists/*
 
 # Create directory structure

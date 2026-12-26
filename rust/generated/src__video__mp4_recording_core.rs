@@ -7,6 +7,7 @@ unsafe extern "C" {
     pub type AVIAMFMixPresentation;
     pub type AVIAMFAudioElement;
     pub type AVCodecTag;
+    pub type audio_transcoder;
     unsafe fn access(
         __name: *const ::core::ffi::c_char,
         __type: ::core::ffi::c_int,
@@ -67,7 +68,7 @@ unsafe extern "C" {
         output_path: *const ::core::ffi::c_char,
         stream_name: *const ::core::ffi::c_char,
     ) -> *mut mp4_writer_t;
-    unsafe fn mp4_writer_close(writer: *mut mp4_writer_t);
+    unsafe fn mp4_writer_close(writer: *mut mp4_writer_t) -> ::core::ffi::c_int;
     unsafe fn mp4_writer_set_audio(writer: *mut mp4_writer_t, enable: ::core::ffi::c_int);
     unsafe fn mp4_writer_set_segment_duration(
         writer: *mut mp4_writer_t,
@@ -445,6 +446,7 @@ pub struct config_t {
     pub mqtt_ha_snapshot_interval: ::core::ffi::c_int,
     pub health: system_health_policy_settings_t,
     pub detection_engine: detection_engine_config_t,
+    pub playback_detection_limit: ::core::ffi::c_int,
 }
 pub type atomic_int = ::core::ffi::c_int;
 pub type atomic_int_fast64_t = int_fast64_t;
@@ -1874,6 +1876,8 @@ pub struct mp4_audio_state_t {
     pub initialized: ::core::ffi::c_int,
     pub time_base: AVRational,
     pub frame_size: ::core::ffi::c_int,
+    pub transcoder: *mut audio_transcoder,
+    pub voice_enhancement: bool,
     pub mutex: pthread_mutex_t,
 }
 #[derive(Copy, Clone)]

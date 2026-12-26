@@ -8,7 +8,7 @@ if(CMAKE_VERSION VERSION_GREATER_EQUAL "4.0")
     set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 endif()
 
-project(LightNVR VERSION 0.51.1 LANGUAGES C CXX)
+project(LightNVR VERSION 0.52.0 LANGUAGES C CXX)
 
 # Set C/C++ standards
 set(CMAKE_C_STANDARD 11)
@@ -73,7 +73,7 @@ add_definitions(-DLIGHTNVR_MAX_STREAMS=${LIGHTNVR_RESOLVED_MAX_STREAMS})
 
 # Option to enable/disable SOD
 option(ENABLE_SOD "Enable SOD library for object detection" ${LIGHTNVR_OPTIONAL_FEATURE_DEFAULT})
-option(SOD_DYNAMIC_LINK "Dynamically link SOD library instead of static linking" OFF)
+option(SOD_DYNAMIC_LINK "Enable dynamic SOD install/RPATH handling" OFF)
 
 # In-process LiteRT (TFLite) detection engine. Default ON, but auto-disabled at
 # configure time if the third_party/litert submodule isn't initialized, so a
@@ -99,7 +99,7 @@ endif()
 
 # llhttp download configuration. Avoid the LLHTTP_VERSION name because
 # pkg_check_modules(LLHTTP ...) owns that variable when libllhttp is probed.
-set(LLHTTP_DOWNLOAD_REF "release/v9.4.4" CACHE STRING "llhttp tag/ref to download from GitHub")
+set(LLHTTP_DOWNLOAD_REF "release/v9.5.0" CACHE STRING "llhttp tag/ref to download from GitHub")
 
 # HTTPS in the built-in web server (mbedTLS, already required for ONVIF/auth)
 option(ENABLE_SSL "Build HTTPS/TLS support into the built-in web server (mbedTLS)" OFF)
@@ -153,12 +153,14 @@ set(LIGHTNVR_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 # Find required packages
 find_package(PkgConfig REQUIRED)
+# FFmpeg 9.x ABI majors. Keep the upper bounds so a distribution upgrade
+# cannot silently move a release build to the next ABI.
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
-    libavcodec>=61
-    libavformat>=61
-    libavutil>=59
-    libswscale>=8
-    libswresample>=5)
+    libavcodec>=63 libavcodec<64
+    libavformat>=63 libavformat<64
+    libavutil>=61 libavutil<62
+    libswscale>=10 libswscale<11
+    libswresample>=7 libswresample<8)
 pkg_check_modules(SQLITE REQUIRED IMPORTED_TARGET sqlite3)
 pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
 option(ENABLE_S3_ARCHIVE "Enable S3 archive targets (requires libcurl 7.75+)" ON)
@@ -187,13 +189,13 @@ endif()
 option(ENABLE_AUDIO_FILTERS "Enable libavfilter audio filters (voice enhancement)" ON)
 option(ENABLE_AUDIO_DENOISE "Include the afftdn denoiser in voice enhancement" ${LIGHTNVR_OPTIONAL_FEATURE_DEFAULT})
 if(ENABLE_AUDIO_FILTERS)
-    pkg_check_modules(AVFILTER QUIET IMPORTED_TARGET libavfilter>=10)
+    pkg_check_modules(AVFILTER QUIET IMPORTED_TARGET libavfilter>=12 libavfilter<13)
     if(AVFILTER_FOUND)
-        message(STATUS "Found libavfilter: ${AVFILTER_VERSION} (denoise: ${ENABLE_AUDIO_DENOISE})")
+        message(STATUS "Found libavfilter: ${AVFILTER_libavfilter_VERSION} (denoise: ${ENABLE_AUDIO_DENOISE})")
         add_compile_definitions(LIGHTNVR_HAVE_AVFILTER=1
             LIGHTNVR_AUDIO_DENOISE=$<BOOL:${ENABLE_AUDIO_DENOISE}>)
     else()
-        message(WARNING "libavfilter >= 10 not found. Voice enhancement will be unavailable. Install libavfilter-dev to enable.")
+        message(WARNING "FFmpeg 9.x libavfilter (ABI 12) not found. Voice enhancement will be unavailable. Install libavfilter-dev to enable.")
         set(ENABLE_AUDIO_FILTERS OFF)
     endif()
 endif()
@@ -349,6 +351,11 @@ if(ENABLE_LITERT)
     endif()
 
     add_subdirectory(${LITERT_SUBDIR} EXCLUDE_FROM_ALL)
+    if(TARGET xnnpack-delegate)
+        # LiteRT 2.5 uses absl::Mutex in the MoE delegate. Keep its static
+        # dependency after the delegate archive on the final link line.
+        target_link_libraries(xnnpack-delegate absl::synchronization)
+    endif()
 
     # GCC 15+ made attribute-after-declarator a hard error. XNNPACK generated
     # kernels still use the old syntax; downgrade to a warning for those targets.
@@ -407,15 +414,15 @@ if(NOT LLHTTP_FOUND)
     # LLHTTP_REQUIRED_FILES.  Update both together when bumping llhttp.
     # If LLHTTP_DOWNLOAD_REF is overridden to a different ref, the hashes
     # cannot be known here, so downloads proceed unverified with a warning.
-    set(LLHTTP_PINNED_REF "release/v9.4.4")
+    set(LLHTTP_PINNED_REF "release/v9.5.0")
     set(LLHTTP_DOWNLOAD_REF_TYPE "tag" CACHE STRING "Type of LLHTTP_DOWNLOAD_REF: tag, branch, or commit")
     set_property(CACHE LLHTTP_DOWNLOAD_REF_TYPE PROPERTY STRINGS tag branch commit)
     string(TOLOWER "${LLHTTP_DOWNLOAD_REF_TYPE}" LLHTTP_DOWNLOAD_REF_TYPE)
     set(LLHTTP_REQUIRED_HASHES
-        "f3ef756529b7444630717fa5540d4a1c9a1256874bda823c49c5a99c37f89429"
-        "0f8590206fe2f264db2825401b5fb856b979ee1363dc88b06f36dc9577afb941"
+        "a40d8546ea80981acab811bade686fbeaf2d595ffce158de81f965ddd189f36b"
+        "5991f488c37fd8ac14a6601ec66cf314894c3ab17136bf1b4a334fd56ad8996c"
         "a1f2b23168f8e9b5bfa464c89027d3ca259fc649ae3d7e72bfff997d1aeb5d72"
-        "52a7011f979b31f761403c1a333bf7fc26dc70f5745d8488eed1609c92097100"
+        "47ecc66bbd19aa6a50c16d4e3a1b3ece50a687a4bbc08defd719056a5e5f6d1a"
     )
     if(LLHTTP_DOWNLOAD_REF_TYPE STREQUAL "tag" AND
        LLHTTP_DOWNLOAD_REF STREQUAL LLHTTP_PINNED_REF)
@@ -592,7 +599,7 @@ set(FAAC_SOURCES
     "${FAAC_DIR}/libfaac/util.c"
 )
 set(FAAC_DEFINITIONS
-    PACKAGE_VERSION="3.0.0"
+    PACKAGE_VERSION="3.1.2"
     PACKAGE="faac"
     MAX_CHANNELS=8
     FAAC_SBR_DECIMATION=1
@@ -813,7 +820,7 @@ if(ENABLE_SENTRY)
     set(SENTRY_BUILD_TESTS OFF CACHE BOOL "No SDK tests" FORCE)
     FetchContent_Declare(sentry_native
         GIT_REPOSITORY https://github.com/getsentry/sentry-native.git
-        GIT_TAG 7afc37457d7fcc37fb0bace9c8045d3fa687717f # 0.17.6
+        GIT_TAG 3a75314cf1549faf24ba34e63162687469d57b69 # 0.17.8
         GIT_SUBMODULES "")
     if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.14")
         FetchContent_MakeAvailable(sentry_native)
@@ -940,7 +947,7 @@ if(ENABLE_SOD)
 
 
     else()
-        message(STATUS "Using static linking for SOD library")
+        message(STATUS "Using default SOD build-tree link configuration")
     endif()
 endif()
 
@@ -993,6 +1000,28 @@ else()
         if(GIT_REV_PARSE_RESULT EQUAL 0 AND NOT "${GIT_COMMIT_CANDIDATE}" STREQUAL "")
             set(GIT_COMMIT "${GIT_COMMIT_CANDIDATE}")
             string(TOLOWER "${GIT_COMMIT}" GIT_COMMIT)
+
+            # HEAD changes on checkout, but a commit advances the branch ref.
+            # Git resolves worktree-local HEAD and shared refs separately.
+            execute_process(
+                COMMAND "${GIT_EXECUTABLE}" symbolic-ref -q HEAD
+                WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+                OUTPUT_VARIABLE head_ref OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET
+            )
+            foreach(ref IN ITEMS HEAD ${head_ref})
+                execute_process(
+                    COMMAND "${GIT_EXECUTABLE}" rev-parse --git-path "${ref}"
+                    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+                    OUTPUT_VARIABLE ref_path OUTPUT_STRIP_TRAILING_WHITESPACE
+                )
+                get_filename_component(ref_path "${ref_path}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+                # A packed branch gains a loose ref on the next commit.
+                file(GLOB ref_file CONFIGURE_DEPENDS "${ref_path}")
+                if(ref_file)
+                    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ref_file}")
+                endif()
+            endforeach()
         endif()
     endif()
 endif()
@@ -1028,7 +1057,7 @@ if(ENABLE_SOD)
     if(SOD_DYNAMIC_LINK)
         message(STATUS "  - SOD linking method: Dynamic")
     else()
-        message(STATUS "  - SOD linking method: Static")
+        message(STATUS "  - SOD link configuration: Default")
     endif()
 endif()
 message(STATUS "- LiteRT (in-process TFLite engine): ${ENABLE_LITERT}")

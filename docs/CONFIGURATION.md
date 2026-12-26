@@ -4,25 +4,44 @@ This document describes the configuration options for LightNVR.
 
 ## Configuration File
 
-LightNVR supports two configuration file formats:
+LightNVR uses **INI format only**, with sections and key-value pairs. The former
+flat key-value format and `lightnvr.conf` filenames are no longer read.
 
-1. **INI format** (recommended): A structured configuration format with sections and key-value pairs.
-2. **Legacy key-value format**: A simple key-value configuration format.
+By default, LightNVR looks for a configuration file in the following locations
+(in order):
 
-By default, LightNVR looks for a configuration file in the following locations (in order):
-
-1. `./lightnvr.ini` (INI format in current directory)
-2. `/etc/lightnvr/lightnvr.ini` (INI format in system directory)
-3. `./lightnvr.conf` (legacy format in current directory)
-4. `/etc/lightnvr/lightnvr.conf` (legacy format in system directory)
+1. `./lightnvr.ini` (current directory)
+2. `/etc/lightnvr/lightnvr.ini` (system directory)
+3. `./config/lightnvr.ini` (repository layout)
 
 You can specify a different configuration file using the `-c` option:
 
 ```bash
-./lightnvr -c /path/to/config.conf
+./lightnvr -c /path/to/config.ini
 ```
 
-When saving configuration changes through the web interface, LightNVR will prefer to use the INI format.
+#### Stream-level API overrides
+
+A stream whose only detection engine is an `api` engine may override `format`,
+`backend` and `detector_name` in that engine's `config` object via
+`PUT /api/streams/{name}/detection-engines`; see
+[Detection Engines](DETECTION_ENGINES.md).
+
+#### Wire formats
+
+LightNVR grabs one JPEG per detection interval and posts it to the API. It
+never asks the detector to open the camera stream itself, so streaming request
+modes offered by some servers are not used.
+
+**light-object-detect** (default)
+
+Request: `POST <url>?backend=<backend>&confidence_threshold=<0-1>&return_image=false`
+as `multipart/form-data` with a single `file` part containing the JPEG.
+
+
+Configuration changes saved through the web interface are written back as INI.
+Stream-specific sections such as `[stream.0]` are ignored; stream settings live in
+the SQLite database and are managed through the web UI or API.
 
 ## INI Format
 
@@ -32,8 +51,8 @@ The INI format is a structured configuration format that organizes settings into
 ; LightNVR Configuration File (INI format)
 
 [general]
-pid_file = /var/run/lightnvr.pid
-log_file = /var/log/lightnvr.log
+pid_file = /var/run/lightnvr/lightnvr.pid
+log_file = /var/log/lightnvr/lightnvr.log
 log_level = 2  ; 0=ERROR, 1=WARN, 2=INFO, 3=DEBUG
 syslog_enabled = false  ; Enable logging to syslog
 syslog_ident = lightnvr  ; Syslog identifier
@@ -173,8 +192,8 @@ The configuration file is divided into several sections:
 
 ```ini
 [general]
-pid_file = /var/run/lightnvr.pid
-log_file = /var/log/lightnvr.log
+pid_file = /var/run/lightnvr/lightnvr.pid
+log_file = /var/log/lightnvr/lightnvr.log
 log_level = 2  ; 0=ERROR, 1=WARN, 2=INFO, 3=DEBUG
 syslog_enabled = false  ; Enable logging to syslog
 syslog_ident = lightnvr  ; Syslog identifier (application name)
@@ -310,8 +329,20 @@ auth_enabled = true
 username = admin
 ; password = ; only read when the admin account is first created
 auth_timeout_hours = 24
+auth_absolute_timeout_hours = 168
+trusted_device_days = 30
 audio_disabled = false
+auto_disabled = false
+default_playback_transport = auto
+webrtc_disabled = false
+hls_disabled = false
+mse_disabled = false
 ; trusted_proxy_cidrs = 127.0.0.1/32,::1/128
+force_mfa_on_login = false
+login_rate_limit_enabled = true
+login_rate_limit_max_attempts = 5
+login_rate_limit_window_seconds = 300
+web_compression_enabled = true
 web_thread_pool_size = 8
 ```
 
@@ -320,9 +351,9 @@ web_thread_pool_size = 8
 - `root`: Directory containing web interface files
 - `ssl_enabled`: Serve the web interface over HTTPS instead of HTTP on `port` (default: false). Needs a build configured with `-DENABLE_SSL=ON`; a build without it logs a warning and keeps serving HTTP. See [HTTPS without a reverse proxy](REVERSE_PROXY.md#https-without-a-reverse-proxy).
 - `ssl_cert_path`: PEM certificate file, leaf certificate first, followed by any intermediates
-- `ssl_key_path`: PEM private key for that certificate (unencrypted). If either file is missing, unreadable or does not match the other, LightNVR does not start the web server; it never falls back to plain HTTP.
+- `ssl_key_path`: PEM private key for that certificate (unencrypted). In builds with SSL support enabled (`-DENABLE_SSL=ON`), if either file is missing, unreadable or does not match the other, LightNVR does not start the web server and does not fall back to plain HTTP. For native HTTPS deployments, verify your build includes SSL support.
 - `auth_enabled`: Whether to enable authentication for the web interface
-- `username`: Username for web interface authentication
+- `username`: Legacy setting. The initial database account is always named `admin`. Manage user accounts on the **Users** page.
 - `password`: Password used **only** when the admin account is first created. If unset, the account is created as `admin` / `admin` — see the warning below. Once the account exists this setting is ignored; passwords live in the database and are changed from the **Users** page.
 - `auth_timeout_hours`: Session timeout in hours (default: 24)
 - `audio_disabled`: Instance-wide compliance policy (default: false). When true,
@@ -348,7 +379,12 @@ web_thread_pool_size = 8
 - `login_rate_limit_window_seconds`: Length of the rate-limit window (default: 300, minimum 10).
 - `webrtc_disabled`, `hls_disabled`, `mse_disabled`: Hide that live-view transport on the dashboard (default: false for each).
 - `auto_disabled`: Hide the **Auto** view and use the first enabled transport instead (default: false).
-- `default_playback_transport`: Transport profile given to new streams: `auto` (default), `webrtc_only`, `mse_only` or `hls_only`.
+- `default_playback_transport`: Transport profile given to new streams: `auto` (default), `webrtc_only`, `mse_only`, `hls_only`, `webrtc_then_mse`, or `mse_then_hls`. Unknown values fall back to `auto`.
+- `web_compression_enabled`: Compress compressible web responses (default: true).
+- The INI parser accepts and saves the legacy `web_use_minified_assets` and
+  `web_cache_max_age_*` keys. The libuv server ignores them when serving files.
+  The frontend build determines minification. Configure static asset cache
+  lifetimes at the reverse proxy if needed.
 - `demo_mode`: Give unauthenticated visitors **viewer** access (default: false). Intended for public demonstration instances; never enable it on a recorder with private cameras.
 
 Slow-request logs distinguish `HTTP worker queue wait`, `handler execution`,
@@ -411,6 +447,8 @@ format = light-object-detect  ; or doods2
 backend = onnx                ; light-object-detect only
 detector_name = default       ; doods2 only
 detection_threshold = 50      ; Default confidence threshold (0-100%)
+pre_detection_buffer = 5      ; Seconds kept before detection
+post_detection_buffer = 10    ; Seconds recorded after last detection
 ```
 
 - `url`: URL of the external detection API. A stream's **Custom API Endpoint**
@@ -432,13 +470,41 @@ detection_threshold = 50      ; Default confidence threshold (0-100%)
 ```ini
 [detection]
 grace_period = 2
+playback_limit = 200
 ```
 
-- `grace_period`: Seconds after the last detection before the post-detection buffer starts counting down, so brief gaps in detections do not split one event into several (default: 2, range 0-60). Applies to every detection backend.
+- `grace_period`: Additional seconds waited after the last detection before the post-detection buffer starts counting down, so brief gaps in detections do not split one event into several. The effective delay is `grace_period` plus the recording grace sampling interval (`recording_grace_interval`); for streams using multiple detection engines, this interval contribution is the longest configured engine interval (default: 2, range 0-60). Applies to every detection backend.
+- `playback_limit`: Maximum detection rows returned for a playback time range (default: 200; `0` means unlimited).
 
 ### In-process LiteRT Engine
 
-Available in builds configured with `-DENABLE_LITERT=ON` (see [BUILD.md](BUILD.md)). Streams whose model path ends in `.tflite` run through this engine instead of an external API. Labels are read from a `<model>.labels.txt` file next to the model.
+Build with `-DENABLE_LITERT=ON` (see [BUILD.md](BUILD.md)) and set
+`enabled = true` under `[detection_engine]` to run `.tflite` models locally.
+The engine requires exactly one input and one output. Each tensor can use
+`float32`, `uint8`, or `int8`.
+
+| Tensor | Shape | Contents |
+| --- | --- | --- |
+| Input | `[1,H,W,3]` | One RGB image in NHWC order; float32 expects normalized values in `[0,1]`, affine uint8/int8 is quantized from normalized `[0,1]`, and only unquantized uint8 uses raw RGB bytes (`[0,255]`) |
+| Output | `[1,N,6]` | One row per detection with `x1, y1, x2, y2, confidence, class_id` |
+
+The engine rejects incompatible tensor shapes and types at initialization.
+For YOLO, use an end-to-end export that produces detection rows. Raw prediction
+heads require additional processing.
+
+Labels are read from a `<model>.labels.txt` file next to the model. Each line
+corresponds to a class ID, starting at zero. Blank lines keep their position and
+use `class_<id>`.
+
+To specify bounding box units for a model such as `camera.tflite`, put the single word
+`normalized` (fractions of the input dimensions) or `pixels` (model input pixels)
+in `camera.coords.txt` beside it. Restart LightNVR to reload these files.
+An empty, unreadable, or malformed units file prevents the model from loading.
+Correct the file or remove it to restore automatic detection.
+
+Without a units file, LightNVR estimates units from detections that meet the
+confidence threshold on each frame. Set units explicitly if pixel coordinates
+can be very small or normalized boxes extend outside the image.
 
 ```ini
 [detection_engine]
@@ -449,23 +515,8 @@ delegate = xnnpack
 
 - `enabled`: Enable the in-process engine (default: false)
 - `threads`: Interpreter threads (default: 1, range 1-16)
-- `delegate`: `xnnpack` (default), `gpu` (requires `-DLITERT_WITH_GPU=ON`) or `none`. Unknown values fall back to `xnnpack`.
+- `delegate`: `xnnpack` (default), `gpu` (requires `-DLITERT_WITH_GPU=ON`) or `none`. The configuration parser replaces unknown names with `xnnpack`. If the selected delegate is unavailable, LiteRT runs on the CPU without a delegate.
 
-A stream whose only detection engine is an `api` engine may override `format`,
-`backend` and `detector_name` in that engine's `config` object via
-`PUT /api/streams/{name}/detection-engines`; see
-[Detection Engines](DETECTION_ENGINES.md).
-
-#### Wire formats
-
-LightNVR grabs one JPEG per detection interval and posts it to the API. It
-never asks the detector to open the camera stream itself, so streaming request
-modes offered by some servers are not used.
-
-**light-object-detect** (default)
-
-Request: `POST <url>?backend=<backend>&confidence_threshold=<0-1>&return_image=false`
-as `multipart/form-data` with a single `file` part containing the JPEG.
 
 Response:
 
@@ -487,13 +538,17 @@ Request: `POST <url>` with `Content-Type: application/json`:
 
 ```json
 {"id": "<stream name>", "detector_name": "<detector_name>",
- "detect": {"*": <threshold x 100>}, "data": "<base64 JPEG>"}
+ "detect": {"*": 50}, "data": "<base64 JPEG>"}
 ```
 
+`detect["*"]` uses the same 0-100 scale as `detection_threshold` (for example,
+`detection_threshold = 50` sends `"*": 50`).
+
 Response: the standard [DOODS2](https://github.com/snowzach/doods2) detect
-response. `top`/`left`/`bottom`/`right` are normalized 0-1 and `confidence` is
-0-100; LightNVR converts both to its internal 0-1 scale. A non-empty `error`
-field fails the request.
+response. `top`/`left`/`bottom`/`right` are normalized 0-1, and `confidence` is
+0-100; LightNVR keeps coordinates as normalized values and converts only
+`confidence` to its internal 0-1 scale. A non-empty `error` field fails the
+request.
 
 ### Memory Optimization
 
@@ -525,21 +580,36 @@ hw_accel_device =
 
 ```ini
 [go2rtc]
+enabled = true
+api_port = 1984
+rtsp_port = 8554
 webrtc_enabled = true
 webrtc_listen_port = 8555
 stun_enabled = true
 stun_server = stun.l.google.com:19302
 ; external_ip =
 ; ice_servers =
-; proxy_max_inflight = 16
+force_native_hls = false
+proxy_max_inflight = 16
+; direct_playback = false
+; direct_playback_demo = false
+; playback_http_port = 1985
+; playback_rtsp_port = 8556
+; turn_enabled = false
+; turn_server_url =
+; turn_username =
+; turn_password =
 ```
 
+- `enabled`: Run LightNVR-managed go2rtc (default: true)
 - `webrtc_enabled`: Enable WebRTC streaming (default: true)
 - `webrtc_listen_port`: Port for WebRTC connections (default: 8555)
 - `stun_enabled`: Enable STUN for NAT traversal (default: true)
 - `stun_server`: Primary STUN server address
 - `external_ip`: External IP for complex NAT scenarios (leave empty for auto-detection)
 - `ice_servers`: Custom ICE servers, comma-separated (format: `stun:host:port` or `turn:host:port`)
+- `direct_playback`, `direct_playback_demo`: Enable external read-only playback endpoints; configure the HTTPS proxy route before enabling (default: false). See [Reverse Proxy & HTTPS](REVERSE_PROXY.md).
+- `playback_http_port`, `playback_rtsp_port`: Ports for direct playback HTTP (`1985`) and RTSP (`8556`) endpoints
 - `proxy_max_inflight`: Maximum concurrent HLS/snapshot proxy requests (default: 16, range: 1-128)
 - `binary_path`: go2rtc executable (default: `/usr/local/bin/go2rtc`, set at build time by `-DGO2RTC_BINARY_PATH`)
 - `config_dir`: Directory for the generated go2rtc configuration (default: `/etc/lightnvr/go2rtc`)
@@ -702,3 +772,4 @@ If you encounter issues with your configuration:
 4. Monitor memory usage to ensure you're not exceeding the available memory:
    ```
    top -p $(pgrep lightnvr)
+   ```

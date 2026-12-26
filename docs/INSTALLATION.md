@@ -11,7 +11,7 @@ This document provides detailed instructions for installing LightNVR on various 
    - [Pre-built Packages](#pre-built-packages)
 3. [Platform-Specific Instructions](#platform-specific-instructions)
    - [Debian/Ubuntu](#debianubuntu)
-   - [Fedora/RHEL/CentOS](#fedorarhel-centos)
+   - [Fedora/RHEL/CentOS](#fedorarhelcentos)
    - [Arch Linux](#arch-linux)
    - [Ingenic A1](#ingenic-a1)
    - [Raspberry Pi](#raspberry-pi)
@@ -72,7 +72,7 @@ cd lightnvr
 git submodule update --init --recursive
 ```
 
-LightNVR 0.48.x requires the pinned OpenSensor go2rtc fork for live view. A
+Current LightNVR releases require the pinned OpenSensor go2rtc fork for live view. A
 stock upstream go2rtc binary does not acknowledge LightNVR's media policy.
 Build the submodule with `./scripts/install_go2rtc.sh` (requires Go), or set
 `[go2rtc] binary_path` to your own build of the pinned submodule. The installer
@@ -250,17 +250,10 @@ Pre-built packages are available from GitHub Releases.
 #### Downloading from GitHub Releases
 
 Visit the [LightNVR Releases page](https://github.com/opensensor/lightNVR/releases) and
-download the package matching **both** your architecture and your Debian suite. Assets are
-named `lightnvr_<version>_<suite>_<arch>.deb`, for example:
-
-```
-lightnvr_0.47.2_trixie_arm64.deb    # Debian 13 / Raspberry Pi OS (trixie), 64-bit
-lightnvr_0.47.2_sid_amd64.deb       # Debian unstable, x86-64
-lightnvr_0.47.2_trixie_armhf.deb    # 32-bit ARM
-```
-
-The suite matters: the packages link against that release's system libraries, so a `sid`
-package on a `trixie` system will fail to satisfy its dependencies.
+choose the Debian sid package for your architecture (`amd64`, `arm64` or `armhf`).
+Packages built from main require FFmpeg 9.x. For Debian 13 (Trixie), Raspberry Pi OS
+and Ubuntu with older system libraries, use the [container](DOCKER.md). Older
+releases may also list Trixie packages.
 
 From 0.47.3, each release also carries `lightnvr-rs_<version>_sid_amd64.deb`, the build
 generated from the same C sources as Rust (see [rust/README.md](../rust/README.md)). Install
@@ -269,14 +262,11 @@ one package or the other, not both.
 #### Debian/Ubuntu
 
 ```bash
-# Substitute the version, suite and architecture you need
-wget https://github.com/opensensor/lightNVR/releases/download/0.47.2/lightnvr_0.47.2_trixie_arm64.deb
-
-# Install the package
-sudo dpkg -i lightnvr_0.47.2_trixie_arm64.deb
-
-# Install any missing dependencies
-sudo apt-get install -f
+# On Debian sid, substitute the release version you need.
+version=0.51.1
+package="lightnvr_${version}_sid_$(dpkg --print-architecture).deb"
+wget "https://github.com/opensensor/lightNVR/releases/download/v${version}/${package}"
+sudo apt install "./${package}"
 ```
 
 #### Other Distributions
@@ -285,6 +275,9 @@ Only `.deb` packages are published. On non-Debian systems, use
 [the container](DOCKER.md) or [build from source](#building-from-source).
 
 ## Platform-Specific Instructions
+
+Source builds require [FFmpeg 9.x development libraries](BUILD.md#prerequisites).
+Check your distribution's versions before installing the packages below.
 
 ### Debian/Ubuntu
 
@@ -302,10 +295,15 @@ sudo apt-get install -y \
     libavformat-dev \
     libavutil-dev \
     libswscale-dev \
+    libswresample-dev \
     libavfilter-dev \
     libuv1-dev \
+    libcjson-dev \
+    zlib1g-dev \
     libcurl4-openssl-dev \
     libmbedtls-dev \
+    libmosquitto-dev \
+    libyaml-dev \
     curl \
     wget
 ```
@@ -328,7 +326,11 @@ sudo dnf install -y \
     ffmpeg-devel \
     libuv-devel \
     libcurl-devel \
+    cjson-devel \
+    zlib-devel \
     mbedtls-devel \
+    mosquitto-devel \
+    libyaml-devel \
     curl \
     wget
 ```
@@ -349,7 +351,11 @@ sudo pacman -S \
     libuv \
     curl \
     wget \
-    mbedtls
+    mbedtls \
+    mosquitto \
+    libyaml \
+    cjson \
+    zlib
 ```
 
 **Note**: `libuv` is required for the HTTP server. `mbedtls` is **required** for ONVIF support and authentication system (cryptographic functions).
@@ -424,10 +430,8 @@ section applies. In order of least to most effort:
 
 1. **Container** — `ghcr.io/opensensor/lightnvr` publishes `arm64` and `arm/v7`. See
    [DOCKER.md](DOCKER.md). This is the path most Pi users want.
-2. **`.deb` package** — prebuilt for `arm64` and `armhf` on the
-   [Releases](https://github.com/opensensor/lightNVR/releases) page, for both Debian
-   trixie (stable) and sid. Match the package to your OS release, not just the
-   architecture.
+2. **`.deb` package** — Debian sid users can download `arm64` and `armhf` builds
+   from the [Releases](https://github.com/opensensor/lightNVR/releases) page.
 3. **From source** — below. Worth it if you are developing, or on an OS release we do not
    package for.
 
@@ -462,6 +466,8 @@ Home Assistant has already dropped it.
 
 ##### Install dependencies
 
+The following commands assume a distribution with FFmpeg 9.x, such as Debian sid.
+
 ```bash
 sudo apt-get update
 sudo apt-get install -y \
@@ -474,10 +480,15 @@ sudo apt-get install -y \
     libavformat-dev \
     libavutil-dev \
     libswscale-dev \
+    libswresample-dev \
     libavfilter-dev \
     libuv1-dev \
+    libcjson-dev \
+    zlib1g-dev \
     libcurl4-openssl-dev \
     libmbedtls-dev \
+    libmosquitto-dev \
+    libyaml-dev \
     curl \
     wget
 ```
@@ -571,9 +582,12 @@ sudo nano /etc/lightnvr/lightnvr.ini
 ```
 
 At minimum, you should:
-- Set a secure password for the web interface
+- Set `[web] password` before the first start if you do not want the fallback
+  `admin` / `admin` account to be created; this value is only read when the admin
+  account is first created
 - Configure storage paths
-- Set up your camera streams
+- Leave camera streams out of the INI file — they are stored in the SQLite
+  database and added through the web UI or API after the service starts
 
 See [CONFIGURATION.md](CONFIGURATION.md) for detailed configuration options.
 
@@ -601,7 +615,10 @@ Open a web browser and navigate to:
 http://your-device-ip:8080
 ```
 
-Log in with the username and password configured in the configuration file.
+On a fresh database, log in as `admin`. Changing `[web] username` does not
+rename this account. Use the password you set before first start. If you left
+it blank, use `admin` and replace it when prompted. Manage existing accounts
+on the **Users** page.
 
 ## Upgrading
 

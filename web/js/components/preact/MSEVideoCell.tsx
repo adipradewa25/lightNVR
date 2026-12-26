@@ -34,6 +34,7 @@ import { MobileTileContextMenu, useMobileTileGestures } from './MobileTileGestur
 import { TileAudioButton } from './TileAudioButton.tsx';
 import { FisheyeEptzCanvas } from './FisheyeEptzCanvas.tsx';
 import { isEptzEnabled } from '../../utils/eptz-config.ts';
+import { createMseQueue } from './live/mseQueue.ts';
 import { useLastFrame } from './live/useLastFrame.ts';
 import { lastFrameOverlayBackground } from './live/lastFrame.ts';
 import { LastFrameBackdrop, LastFrameCaption } from './live/LastFrameFallback.tsx';
@@ -103,6 +104,10 @@ export function MSEVideoCell({
   const [isTogglingEnabled, setIsTogglingEnabled] = useState(false);
   const canControlPrivacy = stream.can_control_privacy !== false;
 
+  useEffect(() => {
+    setPrivacyActive(!!stream.privacy_mode);
+  }, [streamId, stream.name, stream.privacy_mode]);
+
   // Detection overlay visibility state (per-camera toggle, constrained by global toggle)
   const [localShowDetections, setLocalShowDetections] = useState(true);
   const showDetections = globalShowDetections && localShowDetections;
@@ -116,8 +121,6 @@ export function MSEVideoCell({
   const wsRef = useRef<WebSocket | null>(null);
   const mediaSourceRef = useRef<MediaSource | null>(null);
   const sourceBufferRef = useRef<SourceBuffer | null>(null);
-  const bufferRef = useRef<Uint8Array | null>(null);
-  const bufferLenRef = useRef(0);
   const reconnectTimeoutRef = useRef<number | null>(null);
   const initTimeoutRef = useRef<number | null>(null);
   const dataHandlerRef = useRef<((data: ArrayBuffer) => void) | null>(null);
@@ -245,15 +248,6 @@ export function MSEVideoCell({
         const wsUrl = new URL(playback.url.toString().replace(/^http/, 'ws'));
         if (playback.lease) wsUrl.searchParams.set('lease', playback.lease);
         signal.throwIfAborted();
-        // Settled by handleMessage (first media = resolve), handleWsError /
-        // handleClose (reject), or the abort listener below.
-        const connected = new Promise<void>((resolve, reject) => {
-          gateSettleRef.current = { resolve, reject };
-        });
-
-        signal.addEventListener('abort', () => {
-          settleGate(new DOMException('Connection attempt aborted', 'AbortError'));
-        }, { once: true });
 
         // Create WebSocket connection
         const ws = new WebSocket(wsUrl.toString());
@@ -287,7 +281,8 @@ export function MSEVideoCell({
           videoRef.current!.srcObject = ms;
         } else {
           ms.addEventListener('sourceopen', () => {
-            URL.revokeObjectURL(videoRef.current!.src);
+            if (mediaSourceRef.current !== ms || !videoRef.current) return;
+            URL.revokeObjectURL(videoRef.current.src);
             sendCodecs();
           }, { once: true });
           videoRef.current!.src = URL.createObjectURL(ms);
@@ -308,6 +303,7 @@ export function MSEVideoCell({
         ws.addEventListener('open', () => sendCodecs());
 
         ws.addEventListener('message', (ev) => {
+          if (wsRef.current !== ws) return;
           if (typeof ev.data === 'string') {
             handleMessage(JSON.parse(ev.data), ms, MediaSourceClass);
           } else {
@@ -318,13 +314,20 @@ export function MSEVideoCell({
         ws.addEventListener('close', () => { if (wsRef.current === ws) handleClose(); });
         ws.addEventListener('error', () => { if (wsRef.current === ws) handleWsError(); });
 
-        return connected;
+        // Only create a pending gate promise after synchronous setup succeeds.
+        // Otherwise cleanup would reject a promise no caller ever received.
+        return new Promise<void>((resolve, reject) => {
+          gateSettleRef.current = { resolve, reject };
+          signal.addEventListener('abort', () => {
+            reject(new DOMException('Connection attempt aborted', 'AbortError'));
+          }, { once: true });
+        });
       }, {
         priority: priorityForStreamStatus(stream.status),
         signal: cellSignal
       });
     } catch (err) {
-      if (isGateAbort(err) || (err as HandledGateError | null)?.handled) {
+      if (cellSignal.aborted || isGateAbort(err) || (err as HandledGateError | null)?.handled) {
         // Unmounted/superseded, or already surfaced by a WS handler
         return;
       }
@@ -337,6 +340,7 @@ export function MSEVideoCell({
         setIsLoading(false);
         return;
       }
+      cleanup();
       console.error(`[MSE ${stream.name}] Init error:`, err);
       setError((err as Error).message || t('live.failedToInitializeMseStream'));
       setIsLoading(false);
@@ -366,55 +370,49 @@ export function MSEVideoCell({
       sb.mode = 'segments';
       sourceBufferRef.current = sb;
 
-      const buf = new Uint8Array(2 * 1024 * 1024);
-      let bufLen = 0;
-      bufferRef.current = buf;
-      bufferLenRef.current = 0;
+      const queue = createMseQueue(sb);
+      const failBuffer = () => {
+        setError(t('live.failedToCreateMediaBuffer'));
+        setIsLoading(false);
+        setIsPlaying(false);
+        // Release the gate and stop accepting media for this failed attempt.
+        cleanup();
+      };
 
+      let trimming = false;
       sb.addEventListener('updateend', () => {
-        if (!sb.updating && bufLen > 0) {
-          try {
-            sb.appendBuffer(buf.slice(0, bufLen));
-            bufLen = 0;
-            bufferLenRef.current = 0;
-          } catch (e) {
-            // silently ignore — go2rtc pattern
-          }
-        }
-
-        if (!sb.updating && sb.buffered && sb.buffered.length) {
-          const end = sb.buffered.end(sb.buffered.length - 1);
-          const start = end - 5;
-          const start0 = sb.buffered.start(0);
-          if (start > start0) {
-            sb.remove(start0, start);
-            if (ms.setLiveSeekableRange) {
-              ms.setLiveSeekableRange(start, end);
+        if (sourceBufferRef.current !== sb || sb.updating) return;
+        try {
+          // Alternate eviction and append even if keyframe rounding leaves
+          // the buffered start slightly earlier than the requested cutoff.
+          if (!trimming && sb.buffered.length) {
+            const end = sb.buffered.end(sb.buffered.length - 1);
+            const start = end - 5;
+            const start0 = sb.buffered.start(0);
+            if (videoRef.current) {
+              const video = videoRef.current;
+              if (video.currentTime < start) video.currentTime = start;
+              video.playbackRate = Math.max(0.1, end - video.currentTime);
+            }
+            if (start > start0) {
+              trimming = true;
+              sb.remove(start0, start);
+              ms.setLiveSeekableRange?.(start, end);
+              return;
             }
           }
-          if (videoRef.current && videoRef.current.currentTime < start) {
-            videoRef.current.currentTime = start;
-          }
-          if (videoRef.current) {
-            const gap = end - videoRef.current.currentTime;
-            videoRef.current.playbackRate = gap > 0.1 ? gap : 0.1;
-          }
+          trimming = false;
+          queue.flush();
+        } catch {
+          failBuffer();
         }
       });
 
-      // Wire up binary data handler using closure over sb/buf/bufLen
       dataHandlerRef.current = (data: ArrayBuffer) => {
-        if (sb.updating || bufLen > 0) {
-          const b = new Uint8Array(data);
-          buf.set(b, bufLen);
-          bufLen += b.byteLength;
-          bufferLenRef.current = bufLen;
-        } else {
-          try {
-            sb.appendBuffer(data);
-          } catch (e) {
-            // silently ignore — go2rtc pattern
-          }
+        try {
+          queue.append(data);
+        } catch {
+          failBuffer();
         }
       };
 
@@ -549,8 +547,6 @@ export function MSEVideoCell({
     }
 
     sourceBufferRef.current = null;
-    bufferRef.current = null;
-    bufferLenRef.current = 0;
     dataHandlerRef.current = null;
   };
 
@@ -565,7 +561,7 @@ export function MSEVideoCell({
   };
 
   // Auto-retry while the error overlay is visible — see WebRTCVideoCell for rationale.
-  const autoRetryCountdown = useAutoRetry(error, handleRetry);
+  const autoRetryCountdown = useAutoRetry(privacyActive ? null : error, handleRetry);
 
   useEffect(() => {
     if (error && onTransportFailure) onTransportFailure(error);
@@ -679,6 +675,11 @@ export function MSEVideoCell({
   // so no per-cell stagger delay is needed here.
   useEffect(() => {
     if (!stream || !stream.name) return;
+    if (privacyActive) {
+      setIsPlaying(false);
+      setError(null);
+      return;
+    }
 
     cellAbortRef.current = new AbortController();
     initMSE();
@@ -690,21 +691,21 @@ export function MSEVideoCell({
       }
       cleanup();
     };
-  }, [stream?.name, retryCount, useSubStream, forceH264, audioDisabled]);
+  }, [stream?.name, retryCount, useSubStream, forceH264, audioDisabled, privacyActive]);
 
   // Auto-retry when stream status transitions back to 'Running' while the
   // error overlay is visible (e.g. camera came back online after an outage).
   useEffect(() => {
     const prev = prevStatusRef.current;
     prevStatusRef.current = stream.status;
-    if (error && stream.status === 'Running' && prev !== 'Running') {
+    if (!privacyActive && error && stream.status === 'Running' && prev !== 'Running') {
       console.log(`[MSE ${stream.name}] Status changed to Running — auto-retrying after error`);
       autoRetryCountRef.current = 0;
       setError(null);
       setIsLoading(true);
       setRetryCount(c => c + 1);
     }
-  }, [stream.status, error]);
+  }, [stream.status, error, privacyActive]);
 
   // Video element events complete startup or select a compatibility retry.
   useEffect(() => {
@@ -818,11 +819,12 @@ export function MSEVideoCell({
           width: '100%',
           height: '100%',
           // object-fit is set by live.css from the page's data-display-mode (#619).
-          objectViewBox: zoom.objectViewBox,
           transform: zoom.transform,
           transformOrigin: 'center center'
         }}
       />
+
+      {zoom.canvasRef && <canvas className="fullscreen-zoom" ref={zoom.canvasRef} aria-hidden="true" />}
 
       <FisheyeEptzCanvas
         videoRef={videoRef}
@@ -1215,7 +1217,7 @@ export function MSEVideoCell({
       {privacyActive && (
         <div style={{
           position: 'absolute', top: 0, left: 0, right: 0, bottom: 0,
-          backgroundColor: 'rgba(0,0,0,0.85)', zIndex: 15,
+          backgroundColor: '#000', zIndex: 15,
           display: 'flex', flexDirection: 'column',
           alignItems: 'center', justifyContent: 'center', gap: '12px'
         }}>

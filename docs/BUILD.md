@@ -34,10 +34,11 @@ sudo apt-get install -y \
 ```
 
 **Notes:**
-- **FFmpeg 7.1 or newer is required** (`libavcodec` ≥ 61, `libavformat` ≥ 61, `libavutil` ≥ 59,
-  `libswscale` ≥ 8, `libswresample` ≥ 5), tested up to FFmpeg 9.0. Debian 13 and Ubuntu 24.04+
-  ship a compatible version; Debian 12 and Ubuntu 22.04 do not, so build FFmpeg from source
-  there.
+- **FFmpeg 9.x is required**. The library ABI majors are 63 for `libavcodec` and
+  `libavformat`, 61 for `libavutil`, 10 for `libswscale`, 7 for `libswresample` and
+  12 for optional `libavfilter`. Debian sid supplies these packages. On Debian 13
+  and other systems with older libraries, use the [container](DOCKER.md) or install
+  FFmpeg 9.x separately. Keep headers, pkg-config files and runtime libraries together.
 - `libmbedtls-dev` is **required** for ONVIF and authentication.
 - `libmosquitto-dev` (≥ 2.0) and `libyaml-dev` are optional. Without them CMake prints a
   warning and builds without MQTT, or without go2rtc override validation.
@@ -46,6 +47,20 @@ sudo apt-get install -y \
   [nvm](https://github.com/nvm-sh/nvm).
 
 ### Fedora/RHEL/CentOS
+
+`ffmpeg-devel` is provided by RPM Fusion (not Fedora/RHEL/CentOS base repositories).  
+Enable required repositories first:
+
+```bash
+# Fedora
+sudo dnf install -y \
+  https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm
+
+# RHEL/CentOS (including Stream): enable EPEL, then RPM Fusion Free
+sudo dnf install -y epel-release
+sudo dnf install -y \
+  https://download1.rpmfusion.org/free/el/rpmfusion-free-release-$(rpm -E %rhel).noarch.rpm
+```
 
 ```bash
 sudo dnf install -y \
@@ -68,7 +83,10 @@ sudo dnf install -y \
     wget
 ```
 
-**Note**: `mbedtls-devel` is **required** for ONVIF support and authentication system (cryptographic functions).
+**Notes:**
+- **FFmpeg 9.x is required**. If your Fedora/RHEL/CentOS repositories lack 9.x, use a newer distribution/repository set or build FFmpeg from source, then ensure CMake can find matching `libav*` development headers/libraries.
+- `ffmpeg-devel` comes from RPM Fusion Free on Fedora-family systems.
+- `mbedtls-devel` is **required** for ONVIF support and authentication system (cryptographic functions).
 
 ### Arch Linux
 
@@ -103,10 +121,10 @@ cd lightnvr
 # Initialize submodules (required for go2rtc)
 git submodule update --init --recursive
 
-# Build in debug mode (default)
-./scripts/build.sh
+# Build in debug mode
+./scripts/build.sh --debug
 
-# Or build in release mode
+# Build in release mode (default)
 ./scripts/build.sh --release
 
 # Clean build directory before building
@@ -127,7 +145,7 @@ cmake -DCMAKE_BUILD_TYPE=Release -DENABLE_SOD=OFF ../..
 cmake --build . -- -j$(nproc)
 ```
 
-When built without SOD, LightNVR will still function normally but will not have embedded object detection capabilities. You can still use external API-based detection via the `[api_detection]` configuration section.
+When built without SOD, LightNVR will still function normally but will not have **SOD-based** embedded object detection capabilities. Other in-process detection engines (for example, LiteRT) remain available when enabled by the selected build/profile options. You can still use external API-based detection via the `[api_detection]` configuration section.
 
 For more information about SOD integration, see [SOD Integration](SOD_INTEGRATION.md).
 
@@ -170,7 +188,9 @@ linked libraries that nothing used.
 
 ### Build options
 
-Pass these to CMake as `-D<OPTION>=ON|OFF`. "Profile" means `ON` in the default `full`
+Pass these to CMake as `-D<OPTION>=<VALUE>`. Use `ON`/`OFF` only for boolean options;
+for others, use the value type shown in the table (for example `full|embedded`,
+integer ports, or filesystem paths). "Profile" means `ON` in the default `full`
 profile and `OFF` in the `embedded` profile.
 
 | Option | Default | What it controls |
@@ -179,15 +199,16 @@ profile and `OFF` in the `embedded` profile.
 | `ENABLE_GO2RTC` | `ON` | go2rtc integration for WebRTC, MSE and HLS live view |
 | `GO2RTC_BINARY_PATH` | `/usr/local/bin/go2rtc` | Default go2rtc executable path (`[go2rtc] binary_path` overrides it at runtime) |
 | `GO2RTC_CONFIG_DIR` | `/etc/lightnvr/go2rtc` | Default go2rtc configuration directory |
+| `GO2RTC_API_PORT` | `1984` | go2rtc HTTP API port (validated integer 1–65535) |
 | `ENABLE_SSL` | `OFF` | HTTPS in the built-in web server (mbedTLS) |
 | `ENABLE_SOD` | profile | Embedded SOD motion/object detection ([SOD](SOD_INTEGRATION.md)) |
-| `SOD_DYNAMIC_LINK` | `OFF` | Link SOD as a shared library instead of statically |
+| `SOD_DYNAMIC_LINK` | `OFF` | Dynamic-library install/RPATH handling for the SOD target; current CMake builds `libsod.so` shared and copies it into `build/lib` plus installs RPATH when enabled |
 | `ENABLE_LITERT` | profile | In-process LiteRT (TFLite) detection engine (`[detection_engine]` in [Configuration](CONFIGURATION.md#in-process-litert-engine)) |
 | `LITERT_WITH_XNNPACK` | `ON` | Compile the XNNPACK CPU delegate into LiteRT |
 | `LITERT_WITH_GPU` | `OFF` | Compile the OpenCL/GLES GPU delegate into LiteRT |
 | `ENABLE_MQTT` | profile | MQTT event publishing and Home Assistant discovery (needs libmosquitto) |
 | `ENABLE_S3_ARCHIVE` | `ON` | S3 archive targets (needs libcurl 7.75+; see [Storage & Archive](STORAGE_ARCHIVE.md)) |
-| `ENABLE_AUDIO_FILTERS` | `ON` | libavfilter voice enhancement (below) |
+| `ENABLE_AUDIO_FILTERS` | `ON` | libavfilter voice enhancement ([Voice enhancement (libavfilter)](#voice-enhancement-libavfilter)) |
 | `ENABLE_AUDIO_DENOISE` | profile | The afftdn denoiser within voice enhancement |
 | `ENABLE_SENTRY` | `OFF` | Optional Sentry native crash reporting |
 | `BUILD_TESTS` | `OFF` | Build the C unit and integration tests |
@@ -264,11 +285,12 @@ After building, you can run LightNVR directly:
 ./build/Release/bin/lightnvr
 ```
 
-By default, LightNVR will look for a configuration file in the following locations:
-1. `./lightnvr.ini` (INI format in current directory)
-2. `/etc/lightnvr/lightnvr.ini` (INI format in system directory)
-3. `./lightnvr.conf` (legacy format in current directory)
-4. `/etc/lightnvr/lightnvr.conf` (legacy format in system directory)
+By default, LightNVR looks for an INI configuration file in the following locations:
+1. `./lightnvr.ini` (current directory)
+2. `/etc/lightnvr/lightnvr.ini` (system directory)
+3. `./config/lightnvr.ini` (repository layout)
+
+The former flat key-value format and `lightnvr.conf` filenames are no longer read.
 
 You can specify a different configuration file using the `-c` option:
 
@@ -340,7 +362,7 @@ See `./scripts/install.sh --help` for all available options.
 
 ## Cross-Compiling for Ingenic A1
 
-To cross-compile LightNVR for the Ingenic A1 SoC, you need to set up a cross-compilation toolchain. Detailed instructions for cross-compiling will be provided in a separate document.
+To cross-compile LightNVR for the Ingenic A1 SoC, set up the cross-compilation toolchain described in the [Ingenic A1 installation guide](INSTALLATION.md#ingenic-a1).
 
 ## Troubleshooting
 
@@ -363,7 +385,7 @@ If LightNVR fails to start or crashes:
 ### llhttp source fallback
 
 When `libllhttp` is unavailable through pkg-config, CMake downloads generated
-llhttp sources. The default `LLHTTP_DOWNLOAD_REF=release/v9.4.4` is a tag whose
+llhttp sources. The default `LLHTTP_DOWNLOAD_REF=release/v9.5.0` is a tag whose
 files are checked against pinned SHA-256 hashes.
 
 For alternate sources, set both `LLHTTP_DOWNLOAD_REF` and

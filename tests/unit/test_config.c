@@ -420,6 +420,12 @@ void test_default_data_paths_stay_inside_persistent_volume(void) {
     TEST_ASSERT_EQUAL_STRING("/var/lib/lightnvr/data/swap", cfg.swap_file);
 }
 
+void test_default_service_paths(void) {
+    load_default_config(&cfg);
+    TEST_ASSERT_EQUAL_STRING("/var/run/lightnvr/lightnvr.pid", cfg.pid_file);
+    TEST_ASSERT_EQUAL_STRING("/var/log/lightnvr/lightnvr.log", cfg.log_file);
+}
+
 void test_default_config_log_level(void) {
     load_default_config(&cfg);
     TEST_ASSERT_EQUAL_INT(LOG_LEVEL_INFO, cfg.log_level);
@@ -683,6 +689,8 @@ void test_save_config_round_trips_web_cache_and_mp4_faststart(void) {
     cfg.web_cache_max_age_images = 44;
     cfg.web_cache_max_age_fonts = 55;
     cfg.web_cache_max_age_default = 66;
+    TEST_ASSERT_EQUAL_INT(200, cfg.playback_detection_limit);
+    cfg.playback_detection_limit = 0;
     TEST_ASSERT_EQUAL_INT(0, save_config(&cfg, config_path));
 
     memset(&reloaded_cfg, 0, sizeof(reloaded_cfg));
@@ -697,6 +705,7 @@ void test_save_config_round_trips_web_cache_and_mp4_faststart(void) {
     TEST_ASSERT_EQUAL_INT(44, reloaded_cfg.web_cache_max_age_images);
     TEST_ASSERT_EQUAL_INT(55, reloaded_cfg.web_cache_max_age_fonts);
     TEST_ASSERT_EQUAL_INT(66, reloaded_cfg.web_cache_max_age_default);
+    TEST_ASSERT_EQUAL_INT(0, reloaded_cfg.playback_detection_limit);
     TEST_ASSERT_EQUAL_STRING(cfg.db_post_backup_script,
                              reloaded_cfg.db_post_backup_script);
 
@@ -2465,6 +2474,7 @@ int main(void) {
 
     RUN_TEST(test_default_config_web_port);
     RUN_TEST(test_default_data_paths_stay_inside_persistent_volume);
+    RUN_TEST(test_default_service_paths);
     RUN_TEST(test_default_config_log_level);
     RUN_TEST(test_default_config_retention_days);
     RUN_TEST(test_default_config_mp4_faststart_on);

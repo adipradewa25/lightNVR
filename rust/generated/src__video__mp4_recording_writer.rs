@@ -6,6 +6,7 @@ unsafe extern "C" {
     pub type AVIAMFMixPresentation;
     pub type AVIAMFAudioElement;
     pub type AVCodecTag;
+    pub type audio_transcoder;
     unsafe fn pthread_mutex_lock(__mutex: *mut pthread_mutex_t) -> ::core::ffi::c_int;
     unsafe fn pthread_mutex_unlock(__mutex: *mut pthread_mutex_t) -> ::core::ffi::c_int;
     unsafe fn stat(__file: *const ::core::ffi::c_char, __buf: *mut stat) -> ::core::ffi::c_int;
@@ -24,7 +25,7 @@ unsafe extern "C" {
         src_size: size_t,
     ) -> ::core::ffi::c_int;
     static mut g_config: config_t;
-    unsafe fn mp4_writer_close(writer: *mut mp4_writer_t);
+    unsafe fn mp4_writer_close(writer: *mut mp4_writer_t) -> ::core::ffi::c_int;
     static mut recording_contexts: [*mut mp4_recording_ctx_t; 1024];
     unsafe fn add_event(
         r#type: event_type_t,
@@ -352,6 +353,7 @@ pub struct config_t {
     pub mqtt_ha_snapshot_interval: ::core::ffi::c_int,
     pub health: system_health_policy_settings_t,
     pub detection_engine: detection_engine_config_t,
+    pub playback_detection_limit: ::core::ffi::c_int,
 }
 pub type atomic_int = ::core::ffi::c_int;
 pub type atomic_int_fast64_t = int_fast64_t;
@@ -1780,6 +1782,8 @@ pub struct mp4_audio_state_t {
     pub initialized: ::core::ffi::c_int,
     pub time_base: AVRational,
     pub frame_size: ::core::ffi::c_int,
+    pub transcoder: *mut audio_transcoder,
+    pub voice_enhancement: bool,
     pub mutex: pthread_mutex_t,
 }
 #[derive(Copy, Clone)]

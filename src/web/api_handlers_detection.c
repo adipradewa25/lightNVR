@@ -15,7 +15,9 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <errno.h>
 
+#include "utils/strings.h"
 #include "web/api_handlers.h"
 #include "web/request_response.h"
 #include "web/httpd_utils.h"
@@ -39,6 +41,42 @@
 // Without this, a 5-second window paired with a 5-second detection interval creates
 // a guaranteed gap where the API returns nothing (stale box disappears mid-motion).
 #define MIN_DETECTION_AGE 30
+
+// Zero denotes an unset bound, as in the live and open-ended query paths.
+// Decode whole values so truncation or a decoding error cannot hide bad input.
+static bool parse_detection_range(const http_request_t *req, time_t *start, time_t *end) {
+    char query[sizeof(req->query_string)];
+    safe_strcpy(query, req->query_string, sizeof(query), 0);
+    char *cursor = query;
+    char *field;
+    bool seen_start = false, seen_end = false;
+    while ((field = strsep(&cursor, "&")) != NULL) {
+        char *name = strsep(&field, "=");
+        if (!name) return false;
+
+        char decoded_name[sizeof(query)];
+        if (url_decode(name, decoded_name, sizeof(decoded_name)) != 0) return false;
+
+        bool is_start = strcmp(decoded_name, "start") == 0;
+        if (!is_start && strcmp(decoded_name, "end") != 0) continue;
+
+        bool *seen = is_start ? &seen_start : &seen_end;
+        if (*seen || !field) return false;
+        *seen = true;
+
+        char value[sizeof(query)];
+        if (url_decode(field, value, sizeof(value)) != 0 ||
+            !isdigit((unsigned char)value[0])) return false;
+
+        char *tail;
+        errno = 0;
+        long long seconds = strtoll(value, &tail, 10);
+        if (errno == ERANGE || *tail || (long long)(time_t)seconds != seconds) return false;
+        if (is_start) *start = (time_t)seconds;
+        else *end = (time_t)seconds;
+    }
+    return *end == 0 || *start <= *end;
+}
 
 /**
  * @brief Backend-agnostic handler for GET /api/detection/results/:stream
@@ -65,19 +103,9 @@ void handle_get_detection_results(const http_request_t *req, http_response_t *re
     // Parse query parameters for time range
     time_t start_time = 0;
     time_t end_time = 0;
-
-    // Extract start time parameter
-    char start_str[32] = {0};
-    if (http_request_get_query_param(req, "start", start_str, sizeof(start_str)) > 0 && start_str[0]) {
-        start_time = (time_t)strtoll(start_str, NULL, 10);
-        log_info("Using start_time filter: %lld (str='%s')", (long long)start_time, start_str);
-    }
-
-    // Extract end time parameter
-    char end_str[32] = {0};
-    if (http_request_get_query_param(req, "end", end_str, sizeof(end_str)) > 0 && end_str[0]) {
-        end_time = (time_t)strtoll(end_str, NULL, 10);
-        log_info("Using end_time filter: %lld (str='%s')", (long long)end_time, end_str);
+    if (!parse_detection_range(req, &start_time, &end_time)) {
+        http_response_set_json_error(res, 400, "Invalid detection time range");
+        return;
     }
 
     // If no time range specified, compute a per-stream max_age so that a stored
@@ -108,22 +136,14 @@ void handle_get_detection_results(const http_request_t *req, http_response_t *re
         }
     }
     
-    // Get detection results for the stream
-    detection_result_t result;
-    memset(&result, 0, sizeof(detection_result_t));
-    
-    // Also get the timestamps for each detection
-    time_t timestamps[MAX_DETECTIONS];
-    time_t end_timestamps[MAX_DETECTIONS];
-    memset(timestamps, 0, sizeof(timestamps));
-    memset(end_timestamps, 0, sizeof(end_timestamps));
-    
-    // Get persisted event ranges. Ordinary model detections have identical
-    // start/end values; external motion start/stop events may span segments.
+    // Playback spans multiple frames. Live polling and open-ended queries
+    // keep their small, fixed response even when playback is unlimited.
+    int limit = start_time > 0 && end_time > 0
+        ? g_config.playback_detection_limit : MAX_DETECTIONS;
+    detection_row_t *rows = NULL;
     phase = api_phase_begin(req, "detection result database snapshot");
-    int count = get_detection_results_for_camera_readonly(camera.camera_uuid, stream_name, &result,
-                                               timestamps, end_timestamps,
-                                               max_age, start_time, end_time);
+    int count = get_camera_detection_rows_readonly(camera.camera_uuid, stream_name,
+        &rows, limit, max_age, start_time, end_time);
     api_phase_end(&phase);
     
     if (count < 0) {
@@ -137,38 +157,37 @@ void handle_get_detection_results(const http_request_t *req, http_response_t *re
     // timestamp. Keep active external-motion intervals as well so motion events
     // are not hidden while they remain open. Explicit time-range/history queries
     // retain their existing behavior.
-    if (start_time == 0 && end_time == 0 && result.count > 0) {
-        const time_t latest_timestamp = timestamps[0];
+    if (start_time == 0 && end_time == 0 && count > 0) {
+        const time_t latest_timestamp = rows[0].timestamp;
         const time_t now = time(NULL);
         int kept = 0;
 
-        for (int i = 0; i < result.count; i++) {
-            const int latest_batch = timestamps[i] == latest_timestamp;
+        for (int i = 0; i < count; i++) {
+            const int latest_batch = rows[i].timestamp == latest_timestamp;
             const int active_motion =
-                end_timestamps[i] > timestamps[i] &&
-                end_timestamps[i] >= now;
+                rows[i].end_timestamp > rows[i].timestamp &&
+                rows[i].end_timestamp >= now;
 
             if (latest_batch || active_motion) {
                 if (kept != i) {
-                    result.detections[kept] = result.detections[i];
-                    timestamps[kept] = timestamps[i];
-                    end_timestamps[kept] = end_timestamps[i];
+                    rows[kept] = rows[i];
                 }
                 kept++;
             }
         }
 
-        if (kept < result.count) {
+        if (kept < count) {
             log_debug("Live detection response for %s: filtered %d rows to %d "
                       "(latest batch plus active motion intervals)",
-                      stream_name, result.count, kept);
+                      stream_name, count, kept);
         }
-        result.count = kept;
+        count = kept;
     }
     
     // Create JSON response
     cJSON *response = cJSON_CreateObject();
     if (!response) {
+        free(rows);
         log_error("Failed to create response JSON object");
         http_response_set_json_error(res, 500, "Failed to create response JSON");
         return;
@@ -176,15 +195,14 @@ void handle_get_detection_results(const http_request_t *req, http_response_t *re
     
     // Create detections array
     cJSON *detections_array = cJSON_CreateArray();
-    if (!detections_array) {
+    if (!detections_array || !cJSON_AddItemToObject(response, "detections", detections_array)) {
+        cJSON_Delete(detections_array);
+        free(rows);
         log_error("Failed to create detections JSON array");
         cJSON_Delete(response);
         http_response_set_json_error(res, 500, "Failed to create detections JSON");
         return;
     }
-    
-    // Add detections array to response
-    cJSON_AddItemToObject(response, "detections", detections_array);
     
     // Add timestamp
     char timestamp[32];
@@ -231,46 +249,54 @@ void handle_get_detection_results(const http_request_t *req, http_response_t *re
     // per detection. Additive: unlinked detections carry no "observation".
     // Heap, not stack: each link embeds a full annotation (~0.6 KiB).
     observation_detection_link_t *links = NULL;
-    if (result.count > 0 && lightnvr_uuid_is_valid(camera.camera_uuid))
-        links = calloc((size_t)result.count, sizeof(*links));
+    observation_detection_ref_t *refs = NULL;
+    if (count > 0 && lightnvr_uuid_is_valid(camera.camera_uuid)) {
+        refs = calloc((size_t)count, sizeof(*refs));
+        if (refs) links = calloc((size_t)count, sizeof(*links));
+    }
     if (links) {
-        observation_detection_ref_t refs[MAX_DETECTIONS];
-        for (int i = 0; i < result.count; i++) {
-            refs[i].label = result.detections[i].label;
-            refs[i].timestamp = (int64_t)timestamps[i];
+        for (int i = 0; i < count; i++) {
+            refs[i].label = rows[i].detection.label;
+            refs[i].timestamp = (int64_t)rows[i].timestamp;
         }
         phase = api_phase_begin(req, "detection observation link");
-        if (db_observation_link_detections(camera.camera_uuid, refs, (size_t)result.count,
+        if (db_observation_link_detections(camera.camera_uuid, refs, (size_t)count,
                                            links) != DB_OBS_OK) {
             log_warn("Observation links unavailable for stream %s", stream_name);
         }
         api_phase_end(&phase);
     }
 
+    free(refs);
+
     // Add each detection to the array
-    for (int i = 0; i < result.count; i++) {
+    for (int i = 0; i < count; i++) {
         cJSON *detection = cJSON_CreateObject();
-        if (!detection) {
-            log_error("Failed to create detection JSON object");
-            continue;
+        const detection_t *box = &rows[i].detection;
+        if (!detection ||
+            !cJSON_AddStringToObject(detection, "label", box->label) ||
+            !cJSON_AddNumberToObject(detection, "confidence", box->confidence) ||
+            !cJSON_AddNumberToObject(detection, "x", box->x) ||
+            !cJSON_AddNumberToObject(detection, "y", box->y) ||
+            !cJSON_AddNumberToObject(detection, "width", box->width) ||
+            !cJSON_AddNumberToObject(detection, "height", box->height) ||
+            !cJSON_AddNumberToObject(detection, "timestamp", (double)rows[i].timestamp) ||
+            !cJSON_AddNumberToObject(detection, "end_timestamp", (double)rows[i].end_timestamp) ||
+            !cJSON_AddItemToArray(detections_array, detection)) {
+            cJSON_Delete(detection);
+            cJSON_Delete(response);
+            free(links);
+            free(rows);
+            http_response_set_json_error(res, 500, "Failed to create detection JSON");
+            return;
         }
-        
-        // Add detection properties
-        cJSON_AddStringToObject(detection, "label", result.detections[i].label);
-        cJSON_AddNumberToObject(detection, "confidence", result.detections[i].confidence);
-        cJSON_AddNumberToObject(detection, "x", result.detections[i].x);
-        cJSON_AddNumberToObject(detection, "y", result.detections[i].y);
-        cJSON_AddNumberToObject(detection, "width", result.detections[i].width);
-        cJSON_AddNumberToObject(detection, "height", result.detections[i].height);
-        cJSON_AddNumberToObject(detection, "timestamp", (double)timestamps[i]);
-        cJSON_AddNumberToObject(detection, "end_timestamp", (double)end_timestamps[i]);
         cJSON *observation = links ? observation_detection_link_to_json(&links[i]) : NULL;
-        if (observation) cJSON_AddItemToObject(detection, "observation", observation);
-        
-        cJSON_AddItemToArray(detections_array, detection);
+        if (observation && !cJSON_AddItemToObject(detection, "observation", observation))
+            cJSON_Delete(observation);
     }
-    
+
     free(links);
+    free(rows);
 
     // Convert to string
     char *json_str = cJSON_PrintUnformatted(response);
@@ -289,5 +315,5 @@ void handle_get_detection_results(const http_request_t *req, http_response_t *re
     cJSON_Delete(response);
     
     log_info("Successfully handled GET /api/detection/results/%s request, returned %d detections",
-             stream_name, result.count);
+             stream_name, count);
 }

@@ -45,9 +45,12 @@ const FALLBACK_MANIFEST: LocaleManifest = {
     { code: 'uk', name: 'Ukrainian', nativeName: 'Українська' },
     { code: 'ru', name: 'Russian', nativeName: 'Русский' },
     { code: 'ar', name: 'Arabic', nativeName: 'العربية' },
+    { code: 'sv', name: 'Swedish', nativeName: 'Svenska' },
   ],
 };
 
+// A reset also invalidates callers still waiting to start applyLocale.
+let resetGeneration = 0;
 let manifest = FALLBACK_MANIFEST;
 let manifestPromise: Promise<LocaleManifest> | null = null;
 let initPromise: Promise<string> | null = null;
@@ -55,7 +58,7 @@ let currentLocale: string = DEFAULT_LOCALE;
 let localePreference: string | null = null;
 const RTL_LANGUAGES = new Set(['ar', 'he', 'fa', 'ur']);
 let translations: TranslationTable = {};
-let languageChangeListenerRegistered = false;
+let languageChangeTarget: Window | null = null;
 let translationsCache = new Map<string, Promise<TranslationTable | null>>();
 
 const listeners = new Set<() => void>();
@@ -94,8 +97,29 @@ export function resolveSupportedLocale(candidates: string | readonly string[] | 
       return exactMatch;
     }
 
+    const candidateParts = candidate.split('-').filter(Boolean);
+    const candidateLanguage = (candidateParts[0] ?? '').toLowerCase();
+
+    // Preserve Chinese script preferences before generic base-language fallback.
+    // Example: zh-Hant / zh-Hant-TW should prefer Traditional Chinese locales.
+    if (candidateLanguage === 'zh') {
+      // Read only the script and region positions, ignoring extension values.
+      const first = candidateParts[1]?.toLowerCase();
+      const script = first && /^[a-z]{4}$/.test(first) ? first : undefined;
+      const region = candidateParts[script ? 2 : 1]?.toLowerCase();
+      let preferredChineseLocale: string | undefined;
+      if (script === 'hant' || (script !== 'hans' && (region === 'tw' || region === 'hk' || region === 'mo'))) {
+        preferredChineseLocale = supportedLower.get('zh-tw') || supportedLower.get('zh-hant');
+      } else if (script === 'hans' || region === 'cn' || region === 'sg') {
+        preferredChineseLocale = supportedLower.get('zh-cn') || supportedLower.get('zh-hans') ||
+          supportedLower.get('zh');
+      }
+      if (preferredChineseLocale) {
+        return preferredChineseLocale;
+      }
+    }
+
     // Browsers may identify Filipino preferences with the Tagalog code.
-    const candidateLanguage = candidate.split('-')[0]!.toLowerCase();
     const baseLanguage = candidateLanguage === 'tl' ? 'fil' : candidateLanguage;
     const baseMatch = supportedLocales.find((locale) => locale.toLowerCase().split('-')[0] === baseLanguage);
     if (baseMatch) {
@@ -113,7 +137,9 @@ export function getBrowserPreferredLocale() {
 function getStoredLocalePreference() {
   try {
     const stored = localStorage.getItem(LOCALE_STORAGE_KEY);
-    return stored ? resolveSupportedLocale(stored) : null;
+    const normalized = normalizeLocaleCode(stored).toLowerCase();
+    if (!normalized || normalized === AUTO_LOCALE) return null;
+    return resolveSupportedLocale(stored);
   } catch {
     return null;
   }
@@ -133,11 +159,14 @@ function persistLocalePreference(preference: string | null): void {
 
 async function loadManifest() {
   if (!manifestPromise) {
+    const generation = resetGeneration;
     manifestPromise = fetch(getLocalesUrl('manifest.json'), { cache: 'no-cache' })
       .then((response) => response.ok ? response.json() : FALLBACK_MANIFEST)
       .catch(() => FALLBACK_MANIFEST)
       .then((data: LocaleManifest | null) => {
-        manifest = data?.locales?.length ? data : FALLBACK_MANIFEST;
+        if (generation === resetGeneration) {
+          manifest = data?.locales?.length ? data : FALLBACK_MANIFEST;
+        }
         return manifest;
       });
   }
@@ -152,20 +181,31 @@ async function fetchTranslations(locale: string) {
 
   const request = fetch(getLocalesUrl(`${locale}.json`), { cache: 'no-cache' })
     .then((response) => response.ok ? response.json() : null)
-    .catch(() => null);
+    .catch(() => null)
+    .then((data) => {
+      if (!data && translationsCache.get(locale) === request) {
+        translationsCache.delete(locale);
+      }
+      return data;
+    });
 
   translationsCache.set(locale, request);
   return request;
 }
 
 async function loadTranslations(locale: string): Promise<TranslationTable> {
-  const fallbackTranslations = await fetchTranslations(DEFAULT_LOCALE) || {};
-
   if (locale === DEFAULT_LOCALE) {
-    return fallbackTranslations;
+    return await fetchTranslations(DEFAULT_LOCALE) || {};
   }
 
-  const localizedTranslations = await fetchTranslations(locale);
+  const fallbackPromise = fetchTranslations(DEFAULT_LOCALE);
+  const localizedPromise = fetchTranslations(locale);
+  const [fallbackTranslationsRaw, localizedTranslations] = await Promise.all([
+    fallbackPromise,
+    localizedPromise,
+  ]);
+  const fallbackTranslations = fallbackTranslationsRaw || {};
+
   if (localizedTranslations) {
     return { ...fallbackTranslations, ...localizedTranslations };
   }
@@ -183,24 +223,35 @@ function notifyListeners() {
   listeners.forEach((listener) => listener());
 }
 
+let localeApplyGeneration = 0;
+
 async function applyLocale(locale: string): Promise<string> {
+  const requestGeneration = ++localeApplyGeneration;
+  const loadedTranslations = await loadTranslations(locale);
+
+  if (requestGeneration !== localeApplyGeneration) {
+    return currentLocale;
+  }
+
   currentLocale = locale;
-  translations = await loadTranslations(locale);
+  translations = loadedTranslations;
   notifyListeners();
   return currentLocale;
 }
 
+function handleLanguageChange() {
+  if (!localePreference) {
+    void applyLocale(getBrowserPreferredLocale());
+  }
+}
+
 function ensureLanguageChangeListener() {
-  if (languageChangeListenerRegistered || typeof window === 'undefined') {
+  if (languageChangeTarget || typeof window === 'undefined') {
     return;
   }
 
-  window.addEventListener('languagechange', () => {
-    if (!localePreference) {
-      void applyLocale(getBrowserPreferredLocale());
-    }
-  });
-  languageChangeListenerRegistered = true;
+  window.addEventListener('languagechange', handleLanguageChange);
+  languageChangeTarget = window;
 }
 
 export async function initI18n() {
@@ -214,14 +265,17 @@ export async function initI18n() {
       installReduceMotionMediaListener();
     } catch (_err) { /* boot must not fail on preference plumbing */ }
 
+    const generation = resetGeneration;
     initPromise = (async () => {
       await loadManifest();
+      if (generation !== resetGeneration) return currentLocale;
       ensureLanguageChangeListener();
       localePreference = getStoredLocalePreference();
       const initialLocale = localePreference || getBrowserPreferredLocale();
       await applyLocale(initialLocale);
       return currentLocale;
     })().catch(async () => {
+      if (generation !== resetGeneration) return currentLocale;
       manifest = FALLBACK_MANIFEST;
       await applyLocale(DEFAULT_LOCALE);
       return currentLocale;
@@ -232,8 +286,13 @@ export async function initI18n() {
 }
 
 export async function setLocalePreference(preference?: string | null): Promise<string> {
+  const generation = resetGeneration;
   await loadManifest();
-  localePreference = preference ? resolveSupportedLocale(preference) : null;
+  if (generation !== resetGeneration) return currentLocale;
+  const normalizedPreference = normalizeLocaleCode(preference).toLowerCase();
+  localePreference = normalizedPreference && normalizedPreference !== AUTO_LOCALE
+    ? resolveSupportedLocale(preference)
+    : null;
   persistLocalePreference(localePreference);
   return applyLocale(localePreference || getBrowserPreferredLocale());
 }
@@ -244,7 +303,8 @@ export async function setLocalePreference(preference?: string | null): Promise<s
  * controls) use this to restore the page direction for nested text UI.
  */
 export function getTextDirection(locale: string | null | undefined = currentLocale): TextDirection {
-  return RTL_LANGUAGES.has(String(locale || '').split('-')[0]!) ? 'rtl' : 'ltr';
+  const language = String(locale || '').trim().split('-')[0]!.toLowerCase();
+  return RTL_LANGUAGES.has(language) ? 'rtl' : 'ltr';
 }
 
 export function getLocale() {
@@ -263,9 +323,16 @@ export function t(key: string, params?: TranslationParams): string;
 /** @deprecated t() has no fallback argument. A string here is not used as the text; see StreamsView.tsx. */
 export function t(key: string, ignored: string): string;
 export function t(key: string, params: TranslationParams | string = {}): string {
-  const template = translations[key] || key;
+  const rawTemplate = Object.prototype.hasOwnProperty.call(translations, key)
+    ? translations[key]
+    : undefined;
+  const template = typeof rawTemplate === 'string' ? rawTemplate : key;
   return template.replace(/\{([^}]+)\}/g, (_, name: string) => {
-    const value = (params as TranslationParams)[name.trim()];
+    const placeholder = name.trim();
+    if (!Object.prototype.hasOwnProperty.call(params as object, placeholder)) {
+      return '';
+    }
+    const value = (params as TranslationParams)[placeholder];
     return value === undefined || value === null ? '' : String(value);
   });
 }
@@ -309,13 +376,16 @@ export function useI18n() {
 }
 
 export function __resetI18nStateForTests() {
+  resetGeneration += 1;
+  localeApplyGeneration += 1;
   manifest = FALLBACK_MANIFEST;
   manifestPromise = null;
   initPromise = null;
   currentLocale = DEFAULT_LOCALE;
   localePreference = null;
   translations = {};
-  languageChangeListenerRegistered = false;
+  languageChangeTarget?.removeEventListener('languagechange', handleLanguageChange);
+  languageChangeTarget = null;
   translationsCache = new Map();
   listeners.clear();
 }

@@ -36,6 +36,9 @@ typedef struct {
     int initialized;          // Flag to track if audio has been initialized
     AVRational time_base;     // Audio stream timebase
     int frame_size;           // Audio frame size in samples (needed for MP4 muxing)
+    // Direct packet writers own their AAC clock independently of continuous segments.
+    struct audio_transcoder *transcoder;
+    bool voice_enhancement;
     pthread_mutex_t mutex;    // Mutex to protect audio state
 } mp4_audio_state_t;
 
@@ -146,10 +149,12 @@ int mp4_writer_add_audio_stream(mp4_writer_t *writer, const AVCodecParameters *c
  * Close the MP4 writer and release resources
  *
  * @param writer The MP4 writer instance
+ * @return 0 on successful output close, negative on trailer or I/O error.
+ *         The writer is released even on failure.
  */
 // The caller must own the writer and prevent new API calls once close begins.
 // A concurrent stop already in progress is joined before resources are freed.
-void mp4_writer_close(mp4_writer_t *writer);
+int mp4_writer_close(mp4_writer_t *writer);
 
 /**
  * Return the actual encoded duration of an MP4 file in seconds by reading

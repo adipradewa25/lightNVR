@@ -18,6 +18,7 @@
 #define _GNU_SOURCE
 #include "../../src/video/unified_detection_thread.c"
 
+#include <math.h>
 #include <sqlite3.h>
 
 #include "unity.h"
@@ -30,11 +31,14 @@
 #define LIVE_STREAM "udt-live"      /* points at the fixture file */
 #define ENGINE_STREAM "udt-engines" /* carries custom detection engines */
 #define AUDIO_RATE 8000
-#define AUDIO_PACKET 800            /* 100 ms of mono G.711 per video packet */
+/* Four 250 ms packets per 1 fps fixture frame keep a full 250-frame GOP
+ * within the test pre-buffer even when fed without wall-clock delays. */
+#define AUDIO_PACKET 2000
+#define AUDIO_PKTS_PER_VIDEO_SEC (AUDIO_RATE / AUDIO_PACKET)
 
 static char root[] = "/tmp/lightnvr-udt-rec-XXXXXX";
 static char db_path[PATH_MAX];
-static AVFormatContext *source;     /* recording fixture: 600 x 1 s H.264, GOP 200 */
+static AVFormatContext *source;     /* recording fixture: 600 x 1 s H.264, GOP 250 */
 static AVPacket **video_packets;
 static int video_count;
 static int64_t source_duration;     /* fixture length in the video time base */
@@ -110,7 +114,7 @@ static void build_input(enum AVCodecID audio_codec) {
     build_input_channels(audio_codec, 1);
 }
 
-/* Feed the next fixture packet (and a G.711 packet when the input has audio). */
+/* Feed the next fixture packet (and matching G.711 packets when the input has audio). */
 static void feed_one(void) {
     const AVPacket *src = video_packets[cursor % video_count];
     AVPacket *pkt = av_packet_clone(src);
@@ -125,17 +129,20 @@ static void feed_one(void) {
 
     if (ctx->audio_stream_idx >= 0 &&
         input->streams[ctx->audio_stream_idx]->codecpar->codec_id == AV_CODEC_ID_PCM_MULAW) {
-        AVPacket *audio = av_packet_alloc();
-        TEST_ASSERT_NOT_NULL(audio);
-        TEST_ASSERT_EQUAL_INT(0, av_new_packet(audio, AUDIO_PACKET));
-        for (int i = 0; i < AUDIO_PACKET; i++) audio->data[i] = (uint8_t)(0x80 + (i & 0x3f));
-        audio->pts = audio->dts = audio_pts;
-        audio->duration = AUDIO_PACKET;
-        audio->flags = AV_PKT_FLAG_KEY;
-        audio->stream_index = ctx->audio_stream_idx;
-        audio_pts += AUDIO_PACKET;
-        TEST_ASSERT_EQUAL_INT(0, process_packet(ctx, audio));
-        av_packet_free(&audio);
+        TEST_ASSERT_EQUAL_INT(0, AUDIO_RATE % AUDIO_PACKET);
+        for (int n = 0; n < AUDIO_PKTS_PER_VIDEO_SEC; n++) {
+            AVPacket *audio = av_packet_alloc();
+            TEST_ASSERT_NOT_NULL(audio);
+            TEST_ASSERT_EQUAL_INT(0, av_new_packet(audio, AUDIO_PACKET));
+            for (int i = 0; i < AUDIO_PACKET; i++) audio->data[i] = (uint8_t)(0x80 + (i & 0x3f));
+            audio->pts = audio->dts = audio_pts;
+            audio->duration = AUDIO_PACKET;
+            audio->flags = AV_PKT_FLAG_KEY;
+            audio->stream_index = ctx->audio_stream_idx;
+            audio_pts += AUDIO_PACKET;
+            TEST_ASSERT_EQUAL_INT(0, process_packet(ctx, audio));
+            av_packet_free(&audio);
+        }
     }
 }
 
@@ -222,8 +229,29 @@ void setUp(void) {
     input = NULL;
 }
 
+static bool live_context_exists(void) {
+    pthread_mutex_lock(&contexts_mutex);
+    bool exists = find_context_by_name(LIVE_STREAM) != NULL;
+    pthread_mutex_unlock(&contexts_mutex);
+    return exists;
+}
+
+static bool wait_for_live_worker_exit(void) {
+    for (int i = 0; i < 300 && live_context_exists(); i++) usleep(50000);
+    return !live_context_exists();
+}
+
 void tearDown(void) {
+    /* A failed assertion can skip the lifecycle test's explicit stop. The
+     * detached worker frees its own context, so never retain a raw pointer. */
+    if (live_context_exists()) {
+        stop_unified_detection_thread(LIVE_STREAM);
+        TEST_ASSERT_TRUE_MESSAGE(wait_for_live_worker_exit(), "Live worker did not exit");
+    }
+
+    if (stream_has_continuous_writer(STREAM)) unregister_mp4_writer_for_stream(STREAM);
     if (ctx->mp4_writer) udt_stop_recording(ctx);
+    metrics_shutdown();
     for (int i = 0; i < MAX_UNIFIED_DETECTION_THREADS; i++)
         if (detection_contexts[i] == ctx) detection_contexts[i] = NULL;
     cleanup_audio_transcoder(STREAM);
@@ -237,6 +265,47 @@ void tearDown(void) {
 
 /* ---- tests -------------------------------------------------------------- */
 
+/* Startup launches detection first. The same detector must follow the
+ * continuous writer as it registers and leaves the recording schedule. */
+static void test_onvif_follows_late_continuous_writer(void) {
+    static mp4_writer_t continuous;
+    build_input(AV_CODEC_ID_NONE);
+    ctx->annotation_only = true;
+    TEST_ASSERT_FALSE(should_annotate_continuous(ctx));
+
+    TEST_ASSERT_EQUAL_INT(0, register_mp4_writer_for_stream(STREAM, &continuous));
+    atomic_store(&ctx->onvif_motion_detected, 1);
+    atomic_store(&ctx->last_detection_check_time, 0);
+    feed_keyframe();
+    TEST_ASSERT_GREATER_THAN(0, ctx->total_detections);
+    TEST_ASSERT_EQUAL_INT(UDT_STATE_BUFFERING, state());
+    TEST_ASSERT_NULL(ctx->mp4_writer);
+
+    unregister_mp4_writer_for_stream(STREAM);
+    atomic_store(&ctx->last_detection_check_time, 0);
+    atomic_store(&ctx->onvif_motion_detected, 1);
+    feed_keyframe();
+    TEST_ASSERT_EQUAL_INT(UDT_STATE_RECORDING, state());
+    TEST_ASSERT_NOT_NULL(ctx->mp4_writer);
+}
+
+static void test_prebuffer_without_keyframe_keeps_start_time(void) {
+    build_input(AV_CODEC_ID_PCM_MULAW);
+    time_t now = time(NULL);
+    mp4_writer_t writer = {0};
+    for (int i = 1; i <= 2; ++i) {
+        TEST_ASSERT_FALSE(video_packets[i]->flags & AV_PKT_FLAG_KEY);
+        TEST_ASSERT_EQUAL_INT(0, packet_buffer_add_packet(ctx->packet_buffer, video_packets[i],
+                                                         now - 6 + i));
+    }
+    ctx->mp4_writer = &writer;
+    ctx->current_recording_id = 1;
+    flush_prebuffer_and_correct_start(ctx, now, now);
+    ctx->mp4_writer = NULL;
+    ctx->current_recording_id = 0;
+    TEST_ASSERT_FALSE(writer.start_time_corrected);
+}
+
 /* A detection on a keyframe starts a clip from the pre-buffer, transcodes the
  * G.711 track with the stream's voice-enhancement opt-in applied, and the clip
  * is finalised in the catalog once detection stops and the post-buffer ends. */
@@ -249,13 +318,15 @@ static void test_detection_records_pcm_audio_with_voice_enhancement(void) {
     TEST_ASSERT_EQUAL_INT(0, packet_buffer_add_packet(ctx->packet_buffer, video_packets[0],
                                                       time(NULL) - 5));
     cursor = 1;
+    audio_pts = AUDIO_RATE;  /* the seeded video packet spans the first second */
     feed(150);                                  /* fill the pre-buffer, no motion */
+    TEST_ASSERT_EQUAL_INT64((int64_t)cursor * AUDIO_RATE, audio_pts);
     TEST_ASSERT_EQUAL_INT(UDT_STATE_BUFFERING, state());
     TEST_ASSERT_FALSE(get_audio_voice_enhancement(STREAM));
 
     atomic_store(&ctx->onvif_motion_detected, 1);
     atomic_store(&ctx->last_detection_check_time, 0);
-    feed_keyframe();                            /* packet 200 */
+    feed_keyframe();                            /* packet 250 */
     TEST_ASSERT_EQUAL_INT(UDT_STATE_RECORDING, state());
     uint64_t id = atomic_load(&ctx->current_recording_id);
     TEST_ASSERT_NOT_EQUAL_UINT64(0, id);
@@ -263,7 +334,9 @@ static void test_detection_records_pcm_audio_with_voice_enhancement(void) {
     TEST_ASSERT_TRUE(ctx->mp4_writer->has_audio);
     TEST_ASSERT_TRUE(ctx->mp4_writer->is_initialized);
     TEST_ASSERT_TRUE(ctx->mp4_writer->start_time_corrected);
-    TEST_ASSERT_TRUE(get_audio_voice_enhancement(STREAM));
+    TEST_ASSERT_TRUE(ctx->mp4_writer->audio.voice_enhancement);
+    TEST_ASSERT_NOT_NULL(ctx->mp4_writer->audio.transcoder);
+    TEST_ASSERT_FALSE(get_audio_voice_enhancement(STREAM));
     TEST_ASSERT_EQUAL_INT(1, (int)ctx->total_detections);
     TEST_ASSERT_EQUAL_INT(1, (int)ctx->total_recordings);
 
@@ -272,13 +345,25 @@ static void test_detection_records_pcm_audio_with_voice_enhancement(void) {
     atomic_store(&ctx->last_detection_check_time, 0);
     atomic_store(&ctx->last_detection_time, (long long)time(NULL) - 60);
     ctx->post_buffer_seconds = 0;
-    /* Packet 400 finds no detection and enters a zero-length post-buffer; the
+    /* Packet 500 finds no detection and enters a zero-length post-buffer; the
      * audio packet that follows it already sees it expired and stops the clip. */
     feed_keyframe();
     TEST_ASSERT_EQUAL_INT(UDT_STATE_BUFFERING, state());
     TEST_ASSERT_EQUAL_UINT64(0, atomic_load(&ctx->current_recording_id));
     TEST_ASSERT_NULL(ctx->mp4_writer);
     assert_complete_recording(id, 2);
+}
+
+static void test_unbuffered_trigger_starts_on_current_keyframe(void) {
+    build_input(AV_CODEC_ID_NONE);
+    ctx->packet_buffer->active = false;
+    atomic_store(&ctx->external_motion_trigger, 1);
+    feed_keyframe();
+    ctx->packet_buffer->active = true;
+    TEST_ASSERT_EQUAL_INT(UDT_STATE_RECORDING, state());
+    TEST_ASSERT_NOT_NULL(ctx->mp4_writer);
+    TEST_ASSERT_TRUE(ctx->mp4_writer->is_initialized);
+    TEST_ASSERT_FALSE(ctx->mp4_writer->start_time_corrected);
 }
 
 /* Motion forwarded from another stream drives the same state machine: start,
@@ -321,6 +406,188 @@ static void test_external_trigger_cycle(void) {
     assert_complete_recording(id, 1);
 }
 
+/* Start with a fresh health snapshot so an earlier successful recording
+ * cannot mask a failed finalization. */
+static uint64_t start_test_clip(void) {
+    TEST_ASSERT_EQUAL_INT(0, metrics_init(1));
+    build_input(AV_CODEC_ID_NONE);
+    atomic_store(&ctx->external_motion_trigger, 1);
+    feed_keyframe();
+    feed(10);
+    TEST_ASSERT_NOT_NULL(ctx->mp4_writer);
+    TEST_ASSERT_NOT_NULL(ctx->mp4_writer->output_ctx);
+    TEST_ASSERT_NOT_NULL(ctx->mp4_writer->output_ctx->pb);
+    uint64_t id = atomic_load(&ctx->current_recording_id);
+    TEST_ASSERT_NOT_EQUAL_UINT64(0, id);
+    return id;
+}
+
+static void assert_no_completion(uint64_t id) {
+    TEST_ASSERT_EQUAL_INT64(0, scalar("SELECT is_complete FROM recordings WHERE id=?", id));
+    stream_metrics_t snapshot;
+    TEST_ASSERT_EQUAL_INT(1, metrics_snapshot_all(&snapshot, 1));
+    TEST_ASSERT_EQUAL_INT(0, atomic_load(&snapshot.recording_active));
+    TEST_ASSERT_EQUAL_UINT64(0, atomic_load(&snapshot.recording_segments_total));
+    TEST_ASSERT_EQUAL_UINT64(0, atomic_load(&snapshot.recording_bytes_written));
+    TEST_ASSERT_EQUAL_INT64(0, atomic_load(&snapshot.last_completed_segment_ts));
+}
+
+static void test_missing_pts_keeps_live_gop_and_ignores_other_tracks(void) {
+    build_input(AV_CODEC_ID_AAC);
+    ctx->stream_is_live = false;
+    ctx->stream_connect_time = time(NULL) - 3 * ctx->pre_buffer_seconds;
+    for (int i = 0; i < 3; ++i) {
+        AVPacket *pkt = av_packet_clone(video_packets[i]);
+        TEST_ASSERT_NOT_NULL(pkt);
+        pkt->pts = AV_NOPTS_VALUE;
+        pkt->stream_index = i == 2 ? 2 : ctx->video_stream_idx;
+        TEST_ASSERT_EQUAL_INT(0, process_packet(ctx, pkt));
+        av_packet_free(&pkt);
+    }
+    TEST_ASSERT_TRUE(ctx->stream_is_live);
+    TEST_ASSERT_FALSE(ctx->first_video_pts_set);
+    int count = 0, duration = 0;
+    size_t bytes = 0;
+    TEST_ASSERT_EQUAL_INT(0, packet_buffer_get_stats(ctx->packet_buffer, &count, &bytes, &duration));
+    TEST_ASSERT_EQUAL_INT(2, count);
+}
+
+static void test_missing_catalog_id_does_not_keep_clip_open(void) {
+    start_test_clip();
+    atomic_store(&ctx->current_recording_id, 0);
+    atomic_store(&ctx->last_detection_time, time(NULL) - 60);
+    handle_recording_state(ctx, false, time(NULL));
+    TEST_ASSERT_EQUAL_INT(UDT_STATE_POST_BUFFER, state());
+    atomic_store(&ctx->post_buffer_end_time, 0);
+    feed_one();
+    TEST_ASSERT_NULL(ctx->mp4_writer);
+    TEST_ASSERT_EQUAL_INT(UDT_STATE_BUFFERING, state());
+}
+
+static void test_active_clip_rotates_on_keyframe(void) {
+    uint64_t first = start_test_clip();
+    ctx->mp4_writer->creation_time = time(NULL) - ctx->segment_duration;
+    feed(1);
+    TEST_ASSERT_EQUAL_UINT64(first, atomic_load(&ctx->current_recording_id));
+    feed_keyframe();
+    uint64_t second = atomic_load(&ctx->current_recording_id);
+    TEST_ASSERT_NOT_EQUAL_UINT64(0, second);
+    TEST_ASSERT_NOT_EQUAL_UINT64(first, second);
+    TEST_ASSERT_EQUAL_INT(UDT_STATE_RECORDING, state());
+    assert_complete_recording(first, 1);
+    feed(10);
+    TEST_ASSERT_EQUAL_INT(0, udt_stop_recording(ctx));
+    assert_complete_recording(second, 1);
+}
+
+static void test_main_detection_revives_post_buffer(void) {
+    uint64_t id = start_test_clip();
+    atomic_store(&ctx->state, UDT_STATE_POST_BUFFER);
+    while (!(video_packets[cursor % video_count]->flags & AV_PKT_FLAG_KEY)) {
+        atomic_store(&ctx->post_buffer_end_time, time(NULL) + 30);
+        feed_one();
+    }
+    atomic_store(&ctx->post_buffer_end_time, time(NULL));
+    atomic_store(&ctx->onvif_motion_detected, 1);
+    atomic_store(&ctx->last_detection_check_time, 0);
+    feed_keyframe();
+    TEST_ASSERT_EQUAL_INT(UDT_STATE_RECORDING, state());
+    TEST_ASSERT_EQUAL_UINT64(id, atomic_load(&ctx->current_recording_id));
+}
+
+static void test_completed_size_includes_muxer_flush(void) {
+    uint64_t id = start_test_clip();
+    char path[PATH_MAX];
+    safe_strcpy(path, ctx->current_recording_path, sizeof(path), 0);
+    TEST_ASSERT_EQUAL_INT(0, udt_stop_recording(ctx));
+    assert_complete_recording(id, 1);
+    struct stat st;
+    TEST_ASSERT_EQUAL_INT(0, stat(path, &st));
+    TEST_ASSERT_EQUAL_INT64(st.st_size, scalar("SELECT size_bytes FROM recordings WHERE id=?", id));
+    stream_metrics_t snapshot;
+    TEST_ASSERT_EQUAL_INT(1, metrics_snapshot_all(&snapshot, 1));
+    TEST_ASSERT_EQUAL_UINT64(1, atomic_load(&snapshot.recording_segments_total));
+    TEST_ASSERT_EQUAL_UINT64(st.st_size, atomic_load(&snapshot.recording_bytes_written));
+}
+
+static void test_writer_close_uses_catalog_start_and_media_duration(void) {
+    uint64_t id = start_test_clip();
+    time_t start = time(NULL) - 120;
+    TEST_ASSERT_EQUAL_INT(0, update_recording_start_time(id, start));
+    // Give the writer ownership of finalization as in continuous recording.
+    ctx->mp4_writer->current_recording_id = id;
+    int result = mp4_writer_close(ctx->mp4_writer);
+    ctx->mp4_writer = NULL;
+    TEST_ASSERT_EQUAL_INT(0, result);
+    double duration = get_mp4_file_duration_seconds(ctx->current_recording_path);
+    TEST_ASSERT_TRUE(duration > 0 && duration < 120);
+    TEST_ASSERT_EQUAL_INT64(start + (time_t)ceil(duration),
+                            scalar("SELECT end_time FROM recordings WHERE id=?", id));
+}
+
+static bool fail_next_write;
+static uint64_t failed_recording_id;
+static int writes_after_error;
+int __real_mp4_writer_write_packet(mp4_writer_t *, const AVPacket *, const AVStream *);
+int __wrap_mp4_writer_write_packet(mp4_writer_t *writer, const AVPacket *pkt,
+                                   const AVStream *stream) {
+    if (fail_next_write) {
+        fail_next_write = false;
+        failed_recording_id = atomic_load(&ctx->current_recording_id);
+        return AVERROR(ENOSPC);
+    }
+    if (failed_recording_id && failed_recording_id == atomic_load(&ctx->current_recording_id))
+        writes_after_error++;
+    return __real_mp4_writer_write_packet(writer, pkt, stream);
+}
+
+static void test_live_write_failure_returns_to_buffering(void) {
+    uint64_t id = start_test_clip();
+    fail_next_write = true;
+    int ret = process_packet(ctx, video_packets[cursor]);
+    TEST_ASSERT_EQUAL_INT(AVERROR(ENOSPC), ret);
+    TEST_ASSERT_EQUAL_INT(UDT_STATE_BUFFERING, state());
+    TEST_ASSERT_NULL(ctx->mp4_writer);
+    TEST_ASSERT_EQUAL_UINT64(0, ctx->current_recording_id);
+    assert_no_completion(id);
+}
+
+static void test_failed_output_is_not_complete(void) {
+    uint64_t id = start_test_clip();
+    /* AVIO retains the first write error through trailer and close. */
+    ctx->mp4_writer->output_ctx->pb->error = AVERROR(ENOSPC);
+    int result = udt_stop_recording(ctx);
+    assert_no_completion(id);
+    TEST_ASSERT_LESS_THAN_INT(0, result);
+}
+
+static void test_failed_catalog_update_keeps_media_without_completion(void) {
+    uint64_t id = start_test_clip();
+    char path[PATH_MAX];
+    safe_strcpy(path, ctx->current_recording_path, sizeof(path), 0);
+    sql("CREATE TEMP TRIGGER reject_completion BEFORE UPDATE OF is_complete ON recordings "
+        "WHEN NEW.is_complete = 1 BEGIN SELECT RAISE(ABORT, 'test catalog failure'); END;");
+    int result = udt_stop_recording(ctx);
+    sql("DROP TRIGGER reject_completion;");
+    AVFormatContext *clip = NULL;
+    TEST_ASSERT_EQUAL_INT(0, avformat_open_input(&clip, path, NULL, NULL));
+    int info = avformat_find_stream_info(clip, NULL);
+    avformat_close_input(&clip);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT(0, info);
+    assert_no_completion(id);
+    TEST_ASSERT_LESS_THAN_INT(0, result);
+}
+
+static void test_ignored_catalog_update_is_not_complete(void) {
+    uint64_t id = start_test_clip();
+    sql("CREATE TEMP TRIGGER ignore_completion BEFORE UPDATE OF is_complete ON recordings "
+        "WHEN NEW.is_complete = 1 BEGIN SELECT RAISE(IGNORE); END;");
+    int result = udt_stop_recording(ctx);
+    sql("DROP TRIGGER ignore_completion;");
+    assert_no_completion(id);
+    TEST_ASSERT_LESS_THAN_INT(0, result);
+}
+
 static void hand_off_detection(void) {
     pthread_mutex_lock(&ctx->detection_stream_result_mutex);
     memset(&ctx->detection_stream_pending, 0, sizeof(ctx->detection_stream_pending));
@@ -332,6 +599,47 @@ static void hand_off_detection(void) {
     pthread_mutex_unlock(&ctx->detection_stream_result_mutex);
     atomic_store(&ctx->detection_stream_result, 1);
 }
+
+typedef enum { UNBUFFERED_TRIGGER, EXTERNAL_TRIGGER, MAIN_DETECTION, SECONDARY_DETECTION } start_path_t;
+
+static void assert_start_write_failure(start_path_t path) {
+    bool buffered = path != UNBUFFERED_TRIGGER;
+    TEST_ASSERT_EQUAL_INT(0, metrics_init(1));
+    build_input(AV_CODEC_ID_NONE);
+    ctx->packet_buffer->active = buffered;
+    if (buffered) {
+        // More than one packet remains to drain after the first write fails.
+        TEST_ASSERT_EQUAL_INT(0, packet_buffer_add_packet(ctx->packet_buffer, video_packets[0], time(NULL)));
+        TEST_ASSERT_EQUAL_INT(0, packet_buffer_add_packet(ctx->packet_buffer, video_packets[1], time(NULL)));
+    }
+    if (path == SECONDARY_DETECTION) {
+        atomic_store(&ctx->detection_stream_connected, 1);
+        hand_off_detection();
+    } else if (path == MAIN_DETECTION) {
+        atomic_store(&ctx->onvif_motion_detected, 1);
+    } else {
+        atomic_store(&ctx->external_motion_trigger, 1);
+    }
+    failed_recording_id = 0;
+    writes_after_error = 0;
+    fail_next_write = true;
+    int ret = process_packet(ctx, video_packets[0]);
+    ctx->packet_buffer->active = true;
+    fail_next_write = false;
+    TEST_ASSERT_EQUAL_INT(AVERROR(ENOSPC), ret);
+    TEST_ASSERT_NOT_EQUAL_UINT64(0, failed_recording_id);
+    TEST_ASSERT_EQUAL_INT(0, writes_after_error);
+    TEST_ASSERT_EQUAL_INT(UDT_STATE_BUFFERING, state());
+    TEST_ASSERT_NULL(ctx->mp4_writer);
+    TEST_ASSERT_EQUAL_UINT64(0, ctx->current_recording_id);
+    assert_no_completion(failed_recording_id);
+}
+
+static void test_failed_trigger_keyframe(void) { assert_start_write_failure(UNBUFFERED_TRIGGER); }
+static void test_failed_external_prebuffer(void) { assert_start_write_failure(EXTERNAL_TRIGGER); }
+static void test_failed_detection_prebuffer(void) { assert_start_write_failure(MAIN_DETECTION); }
+
+static void test_failed_secondary_prebuffer(void) { assert_start_write_failure(SECONDARY_DETECTION); }
 
 /* Results from the secondary detection stream are consumed on any packet,
  * stored, and start/extend the clip; the ONVIF onset backdates the event. */
@@ -355,13 +663,26 @@ static void test_detection_stream_hand_off(void) {
     feed(1);                                    /* no result: grace exceeded */
     TEST_ASSERT_EQUAL_INT(UDT_STATE_POST_BUFFER, state());
     hand_off_detection();
-    feed(1);                                    /* keep-alive from post-buffer */
+    /* Disconnect between publication and consumption. A pending hit must
+     * still revive the clip, even on a non-keyframe. */
+    atomic_store(&ctx->detection_stream_connected, 0);
+    feed(1);
+    TEST_ASSERT_EQUAL_INT(0, atomic_load(&ctx->detection_stream_result));
     TEST_ASSERT_EQUAL_INT(UDT_STATE_RECORDING, state());
     TEST_ASSERT_EQUAL_INT(2, (int)ctx->total_detections);
+    atomic_store(&ctx->detection_stream_connected, 1);
     feed_keyframe();                            /* writer is live past the flush */
+    char path[PATH_MAX];
+    safe_strcpy(path, ctx->current_recording_path, sizeof(path), 0);
     uint64_t id = atomic_load(&ctx->current_recording_id);
     TEST_ASSERT_EQUAL_INT(0, udt_stop_recording(ctx));
     assert_complete_recording(id, 1);
+    AVFormatContext *clip = NULL;
+    TEST_ASSERT_EQUAL_INT(0, avformat_open_input(&clip, path, NULL, NULL));
+    int64_t frames = clip->streams[0]->nb_frames;
+    avformat_close_input(&clip);
+    // The packet that triggered startup was already in the pre-buffer.
+    TEST_ASSERT_EQUAL_INT64(cursor, frames);
 }
 
 /* ONVIF motion first seen between sampled checks starts recording on the very
@@ -398,7 +719,11 @@ static void test_start_recording_audio_variants(void) {
         TEST_ASSERT_EQUAL_INT(cases[i].has_audio, ctx->mp4_writer->has_audio != 0);
         TEST_ASSERT_EQUAL_INT(cases[i].pending, ctx->mp4_writer->pending_audio_codecpar != NULL);
         TEST_ASSERT_EQUAL_INT(1, ctx->mp4_writer->schedule_restricted);
-        TEST_ASSERT_EQUAL_INT(0, udt_stop_recording(ctx));
+        // No keyframe was fed, so the reserved file must stay incomplete.
+        uint64_t id = atomic_load(&ctx->current_recording_id);
+        TEST_ASSERT_NOT_EQUAL_UINT64(0, id);
+        TEST_ASSERT_LESS_THAN_INT(0, udt_stop_recording(ctx));
+        TEST_ASSERT_EQUAL_INT64(0, scalar("SELECT is_complete FROM recordings WHERE id=?", id));
         avformat_free_context(input);
         input = NULL;
     }
@@ -454,12 +779,10 @@ static void test_blocked_placement_does_not_start(void) {
 /* Stopping without a catalog id still records the clip; stopping with no
  * writer is a no-op. */
 static void test_stop_fallback_and_noop(void) {
-    build_input(AV_CODEC_ID_NONE);
     TEST_ASSERT_EQUAL_INT(0, udt_stop_recording(ctx));
     TEST_ASSERT_EQUAL_INT(-1, udt_stop_recording(NULL));
 
-    TEST_ASSERT_EQUAL_INT(0, udt_start_recording(ctx));
-    uint64_t original = atomic_load(&ctx->current_recording_id);
+    uint64_t original = start_test_clip();
     atomic_store(&ctx->current_recording_id, 0);
     int64_t before = scalar("SELECT count(*) FROM recordings", 0);
     TEST_ASSERT_EQUAL_INT(0, udt_stop_recording(ctx));
@@ -533,7 +856,35 @@ static void test_registry_status_api(void) {
     TEST_ASSERT_EQUAL_INT(0, stop_unified_detection_thread(STREAM));
     TEST_ASSERT_EQUAL_INT(UDT_STATE_STOPPING, get_unified_detection_state(STREAM));
     TEST_ASSERT_FALSE(is_unified_detection_running(STREAM));
+    TEST_ASSERT_EQUAL_INT(-1, start_unified_detection_thread(STREAM, "onvif", 0.5f, 5, 5, false));
+    TEST_ASSERT_EQUAL_PTR(ctx, find_context_by_name(STREAM));
     TEST_ASSERT_EQUAL_INT(0, init_unified_detection_system());   /* already initialised */
+}
+
+/* Hold a worker at STOPPING until the shutdown deadline passes, then
+ * run its exit path synchronously to verify the last owner releases the pool. */
+static void test_shutdown_defers_live_worker_resources(void) {
+    unified_detection_ctx_t *late = calloc(1, sizeof(*late));
+    TEST_ASSERT_NOT_NULL(late);
+    safe_strcpy(late->stream_name, "late-worker", sizeof(late->stream_name), 0);
+    pthread_mutex_init(&late->mutex, NULL);
+    pthread_mutex_init(&late->detection_stream_result_mutex, NULL);
+    late->packet_buffer = create_packet_buffer(late->stream_name, 5, BUFFER_MODE_MEMORY);
+    TEST_ASSERT_NOT_NULL(late->packet_buffer);
+    int slot = find_empty_slot();
+    TEST_ASSERT_GREATER_OR_EQUAL_INT(0, slot);
+    late->slot_idx = slot;
+    atomic_store(&late->state, UDT_STATE_STOPPING);
+    detection_contexts[slot] = late;
+
+    shutdown_unified_detection_system();
+    TEST_ASSERT_EQUAL_PTR(late, detection_contexts[slot]);
+    TEST_ASSERT_TRUE(late->packet_buffer->active);
+    TEST_ASSERT_EQUAL_INT(-1, init_unified_detection_system());
+    unified_detection_thread_func(late);
+    TEST_ASSERT_NULL(detection_contexts[slot]);
+    TEST_ASSERT_FALSE(system_initialized);
+    TEST_ASSERT_EQUAL_INT(0, init_unified_detection_system());
 }
 
 /* Shutdown frees every registered context, closing a writer the thread left
@@ -599,11 +950,18 @@ static void test_runtime_engine_config(void) {
     const stream_detection_engine_t *legacy = engine_named("legacy-primary");
     if (legacy) TEST_ASSERT_EQUAL_STRING("/opt/models/legacy.tflite", legacy->model_path);
     TEST_ASSERT_EQUAL_INT(2, ctx->detection_interval);
-    TEST_ASSERT_GREATER_OR_EQUAL_INT(9, ctx->recording_grace_interval);
+    TEST_ASSERT_EQUAL_INT(10, ctx->recording_grace_interval);
     TEST_ASSERT_TRUE(ctx->has_onvif_engine);
     TEST_ASSERT_TRUE(runtime_has_engine_type(ctx, "object"));
     TEST_ASSERT_FALSE(runtime_has_engine_type(ctx, "api"));
     TEST_ASSERT_FALSE(runtime_has_engine_type(NULL, "motion"));
+
+    sql("UPDATE stream_detection_engines SET enabled=0 WHERE stream_id="
+        "(SELECT id FROM streams WHERE name='" ENGINE_STREAM "');");
+    load_runtime_engine_config(ctx, "onvif", 0.5f, 30);
+    TEST_ASSERT_EQUAL_INT(0, ctx->engine_count);
+    TEST_ASSERT_EQUAL_STRING("", ctx->model_path);
+    TEST_ASSERT_FALSE(ctx->has_onvif_engine);
 
     /* No stored engines: the legacy model becomes the only engine. */
     const struct { const char *model; const char *type; } legacy_models[] = {
@@ -617,6 +975,7 @@ static void test_runtime_engine_config(void) {
         TEST_ASSERT_EQUAL_STRING(legacy_models[i].type, ctx->engines[0].engine_type);
         TEST_ASSERT_EQUAL_STRING(legacy_models[i].model, ctx->model_path);
         TEST_ASSERT_EQUAL_INT(DEFAULT_DETECTION_INTERVAL, ctx->detection_interval);
+        TEST_ASSERT_EQUAL_INT(DEFAULT_DETECTION_INTERVAL, ctx->recording_grace_interval);
         TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.4f, ctx->detection_threshold);
     }
     /* External-trigger-only: no engines, grace follows the sampling interval. */
@@ -673,6 +1032,15 @@ static void test_runtime_engine_fan_out(void) {
     /* Within every interval: nothing is due, so not even ONVIF is re-read. */
     TEST_ASSERT_FALSE(detect_on_decoded_frame(ctx, frame, now + 1, &result));
 
+    /* Missing and negative intervals use the same default in both passes. */
+    ctx->engines[0].interval_seconds = 0;
+    ctx->engines[1].interval_seconds = -1;
+    detect_on_decoded_frame(ctx, frame, now + DEFAULT_DETECTION_INTERVAL - 1, &result);
+    for (int i = 0; i < 2; ++i) TEST_ASSERT_EQUAL_INT64(now, ctx->engine_last_run[i]);
+    detect_on_decoded_frame(ctx, frame, now + DEFAULT_DETECTION_INTERVAL, &result);
+    for (int i = 0; i < 2; ++i)
+        TEST_ASSERT_EQUAL_INT64(now + DEFAULT_DETECTION_INTERVAL, ctx->engine_last_run[i]);
+
     /* append_engine_result keeps only detections above the engine threshold. */
     detection_result_t combined = {0}, candidate = {0};
     candidate.count = 2;
@@ -701,17 +1069,117 @@ static void test_runtime_engine_fan_out(void) {
     av_frame_free(&frame);
 }
 
-static bool live_context_exists(void) {
-    pthread_mutex_lock(&contexts_mutex);
-    bool exists = find_context_by_name(LIVE_STREAM) != NULL;
-    pthread_mutex_unlock(&contexts_mutex);
-    return exists;
+/* Both engines should see the same frame delta, even if the first one
+ * rejects it. Running motion twice would compare the frame against itself. */
+static void test_motion_engines_share_frame_history(void) {
+    safe_strcpy(ctx->stream_name, "udt-shared-motion", sizeof(ctx->stream_name), 0);
+    set_engine(0, "strict", "motion", "motion", 1);
+    set_engine(1, "sensitive", "motion", "motion", 1);
+    ctx->engine_count = 2;
+    ctx->engines[0].threshold = 2.0f;
+    ctx->engines[1].threshold = 0.01f;
+    configure_motion_detection(ctx->stream_name, 0.1f, 0.01f, 0);
+    set_motion_detection_enabled(ctx->stream_name, true);
+    AVFrame *frame = gray_frame();
+    time_t now = time(NULL);
+    bool detected = false;
+    for (int i = 0; i < 4; i++) {
+        memset(frame->data[0], i % 2 ? 0xF0 : 0x10, (size_t)frame->linesize[0] * 32);
+        detection_result_t result;
+        if (detect_on_decoded_frame(ctx, frame, now + i * 10, &result) && result.count > 0)
+            detected = true;
+    }
+    av_frame_free(&frame);
+    set_motion_detection_enabled(ctx->stream_name, false);
+    TEST_ASSERT_TRUE(detected);
+}
+
+/* A detector that works but scores under the threshold must say why nothing
+ * recorded at the default log level, on both dispatch paths (#1825). */
+static void test_threshold_rejection_is_logged(void) {
+    char path[MAX_PATH_LENGTH];
+    snprintf(path, sizeof(path), "%s/threshold.log", root);
+    set_log_level(LOG_LEVEL_INFO);
+    TEST_ASSERT_EQUAL_INT(0, set_log_file(path));
+
+    detection_result_t combined = {0}, candidate = {0};
+    set_engine(0, "motion-a", "motion", "motion", 60);
+    candidate.count = 2;
+    for (int i = 0; i < 2; i++)
+        safe_strcpy(candidate.detections[i].label, "motion", MAX_LABEL_LENGTH, 0);
+    candidate.detections[0].confidence = 0.125f;
+    candidate.detections[1].confidence = 0.25f;
+    append_engine_result(ctx, &ctx->engines[0], &combined, &candidate);
+
+    /* One survivor: the recording explains itself, so no rejection line. */
+    candidate.detections[0].confidence = 0.75f;
+    append_engine_result(ctx, &ctx->engines[0], &combined, &candidate);
+
+    /* Single engine: half the frame changing is motion, but nothing reaches 200%. */
+    ctx->engine_count = 1;
+    ctx->detection_threshold = 2.0f;
+    safe_strcpy(ctx->model_path, "motion", sizeof(ctx->model_path), 0);
+    configure_motion_detection(ctx->stream_name, 0.1f, 0.01f, 0);
+    set_motion_detection_enabled(ctx->stream_name, true);
+    AVFrame *frame = gray_frame();
+    detection_result_t result;
+    time_t now = time(NULL);
+    for (int i = 0; i < 4; i++) {
+        memset(frame->data[0], i % 2 ? 0xF0 : 0x10, (size_t)frame->linesize[0] * 32);
+        TEST_ASSERT_FALSE(detect_on_decoded_frame(ctx, frame, now + i * 10, &result));
+    }
+    av_frame_free(&frame);
+    set_motion_detection_enabled(ctx->stream_name, false);
+
+    set_log_level(LOG_LEVEL_ERROR);
+    char log[16384] = {0};
+    FILE *file = fopen(path, "r");
+    TEST_ASSERT_NOT_NULL(file);
+    size_t length = fread(log, 1, sizeof(log) - 1, file);
+    fclose(file);
+    TEST_ASSERT_TRUE(length > 0);
+    TEST_ASSERT_EQUAL_INT(1, combined.count);
+    TEST_ASSERT_NOT_NULL(strstr(log, "All 2 detections below threshold: best motion (25.0% < 50.0%)"));
+    TEST_ASSERT_NULL(strstr(log, "(75.0% <"));
+    TEST_ASSERT_NOT_NULL(strstr(log, "< 200.0%)"));
+}
+
+static bool fail_worker_start, helper_saw_retiring_slot;
+
+static void *check_registry_on_helper_exit(void *arg) {
+    unified_detection_ctx_t *live = arg;
+    while (atomic_load(&live->detection_stream_thread_running)) usleep(1000);
+    // Avoid hanging the test if the startup path joins under contexts_mutex.
+    if (pthread_mutex_trylock(&contexts_mutex) == 0) {
+        helper_saw_retiring_slot = find_context_by_name(LIVE_STREAM) == live &&
+            !atomic_load(&live->running) && atomic_load(&live->state) == UDT_STATE_STOPPING;
+        pthread_mutex_unlock(&contexts_mutex);
+    }
+    return NULL;
+}
+
+int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                          void *(*entry)(void *), void *arg) {
+    if (fail_worker_start && entry == unified_detection_thread_func) return EAGAIN;
+    if (fail_worker_start && entry == detection_stream_thread_func)
+        entry = check_registry_on_helper_exit;
+    return __real_pthread_create(thread, attr, entry, arg);
+}
+
+static void test_failed_worker_start_joins_helper_outside_registry_lock(void) {
+    helper_saw_retiring_slot = false;
+    fail_worker_start = true;
+    int result = start_unified_detection_thread(LIVE_STREAM, "motion", 0.5f, 5, 5, false);
+    fail_worker_start = false;
+    TEST_ASSERT_EQUAL_INT(-1, result);
+    TEST_ASSERT_TRUE(helper_saw_retiring_slot);
+    TEST_ASSERT_FALSE(live_context_exists());
 }
 
 /* Start a real UDT against the fixture file: it connects, reads and processes
- * packets, and on stop disconnects and frees its own context.  The detection
- * URL is refused (file access is not whitelisted), so that thread backs off
- * until it is stopped, and the ONVIF engine has no derivable endpoint. */
+ * packets, and on stop disconnects and frees its own context.  The ONVIF-only
+ * configuration should leave the secondary decoder idle. */
 static void test_thread_lifecycle_reads_local_source(void) {
     TEST_ASSERT_EQUAL_INT(-1, start_unified_detection_thread(NULL, "onvif", 0.5f, 5, 5, false));
     TEST_ASSERT_EQUAL_INT(-1, start_unified_detection_thread(LIVE_STREAM, NULL, 0.5f, 5, 5, false));
@@ -720,6 +1188,11 @@ static void test_thread_lifecycle_reads_local_source(void) {
     TEST_ASSERT_EQUAL_INT(0, start_unified_detection_thread(LIVE_STREAM, "onvif", 0.5f, 0, 0, true));
     TEST_ASSERT_EQUAL_INT(0, start_unified_detection_thread(LIVE_STREAM, "onvif", 0.5f, 0, 0, true));
     TEST_ASSERT_TRUE(is_unified_detection_running(LIVE_STREAM));
+    pthread_mutex_lock(&contexts_mutex);
+    unified_detection_ctx_t *live = find_context_by_name(LIVE_STREAM);
+    bool secondary_started = live && live->detection_stream_url[0];
+    pthread_mutex_unlock(&contexts_mutex);
+    TEST_ASSERT_FALSE(secondary_started);
 
     uint64_t packets = 0;
     for (int i = 0; i < 200 && packets == 0; i++) {
@@ -730,8 +1203,7 @@ static void test_thread_lifecycle_reads_local_source(void) {
     TEST_ASSERT_EQUAL_INT(STREAM_STATUS_RUNNING, get_unified_detection_effective_status(LIVE_STREAM));
 
     TEST_ASSERT_EQUAL_INT(0, stop_unified_detection_thread(LIVE_STREAM));
-    for (int i = 0; i < 300 && live_context_exists(); i++) usleep(50000);
-    TEST_ASSERT_FALSE(live_context_exists());
+    TEST_ASSERT_TRUE(wait_for_live_worker_exit());
     TEST_ASSERT_EQUAL_INT(UDT_STATE_STOPPED, get_unified_detection_state(LIVE_STREAM));
 }
 
@@ -832,9 +1304,26 @@ int main(void) {
     if (init_unified_detection_system() != 0) return 2;
 
     UNITY_BEGIN();
+    RUN_TEST(test_onvif_follows_late_continuous_writer);
+    RUN_TEST(test_prebuffer_without_keyframe_keeps_start_time);
     RUN_TEST(test_detection_records_pcm_audio_with_voice_enhancement);
+    RUN_TEST(test_unbuffered_trigger_starts_on_current_keyframe);
     RUN_TEST(test_external_trigger_cycle);
+    RUN_TEST(test_missing_pts_keeps_live_gop_and_ignores_other_tracks);
+    RUN_TEST(test_missing_catalog_id_does_not_keep_clip_open);
+    RUN_TEST(test_active_clip_rotates_on_keyframe);
+    RUN_TEST(test_main_detection_revives_post_buffer);
+    RUN_TEST(test_completed_size_includes_muxer_flush);
+    RUN_TEST(test_writer_close_uses_catalog_start_and_media_duration);
+    RUN_TEST(test_failed_trigger_keyframe);
+    RUN_TEST(test_failed_external_prebuffer);
+    RUN_TEST(test_failed_detection_prebuffer);
+    RUN_TEST(test_live_write_failure_returns_to_buffering);
+    RUN_TEST(test_failed_output_is_not_complete);
+    RUN_TEST(test_failed_catalog_update_keeps_media_without_completion);
+    RUN_TEST(test_ignored_catalog_update_is_not_complete);
     RUN_TEST(test_detection_stream_hand_off);
+    RUN_TEST(test_failed_secondary_prebuffer);
     RUN_TEST(test_onvif_onset_fast_path);
     RUN_TEST(test_start_recording_audio_variants);
     RUN_TEST(test_detection_path_rejects_invalid_generated_component);
@@ -843,9 +1332,13 @@ int main(void) {
     RUN_TEST(test_stop_fallback_and_noop);
     RUN_TEST(test_runtime_engine_config);
     RUN_TEST(test_runtime_engine_fan_out);
+    RUN_TEST(test_threshold_rejection_is_logged);
+    RUN_TEST(test_motion_engines_share_frame_history);
     RUN_TEST(test_registry_status_api);
+    RUN_TEST(test_failed_worker_start_joins_helper_outside_registry_lock);
     RUN_TEST(test_thread_lifecycle_reads_local_source);
     RUN_TEST(test_shutdown_cleans_up_stopped_contexts);
+    RUN_TEST(test_shutdown_defers_live_worker_resources);
     RUN_TEST(test_detection_url_requests_audio_when_recording_it);
     RUN_TEST(test_detection_url_is_video_only_without_record_audio);
     RUN_TEST(test_detection_url_is_video_only_under_audio_policy);

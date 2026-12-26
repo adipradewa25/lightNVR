@@ -343,6 +343,7 @@ pub struct config_t {
     pub mqtt_ha_snapshot_interval: ::core::ffi::c_int,
     pub health: system_health_policy_settings_t,
     pub detection_engine: detection_engine_config_t,
+    pub playback_detection_limit: ::core::ffi::c_int,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
@@ -453,7 +454,7 @@ pub const LOG_COMPONENT: [::core::ffi::c_char; 10] =
     unsafe { ::core::mem::transmute::<[u8; 10], [::core::ffi::c_char; 10]>(*b"SystemAPI\0") };
 pub const _log_stream_name: *const ::core::ffi::c_char = NULL_0 as *const ::core::ffi::c_char;
 static mut DEFAULT_LOG_FILE: *const ::core::ffi::c_char =
-    b"/var/log/lightnvr.log\0".as_ptr() as *const ::core::ffi::c_char;
+    b"/var/log/lightnvr/lightnvr.log\0".as_ptr() as *const ::core::ffi::c_char;
 static mut FALLBACK_LOG_FILE: *const ::core::ffi::c_char =
     b"./lightnvr.log\0".as_ptr() as *const ::core::ffi::c_char;
 static mut DEFAULT_MAX_LOG_ENTRIES: ::core::ffi::c_int = 500 as ::core::ffi::c_int;

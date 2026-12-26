@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <signal.h>
 
 // Define PATH_MAX if not defined
@@ -47,21 +48,27 @@ extern active_recording_t active_recordings[MAX_STREAMS];
 
 /* The packet-fed writer has no record_segment() shutdown path. Drain its
  * transcoder before the trailer, including recordings shorter than one frame. */
-static void flush_writer_audio(mp4_writer_t *writer)
+static int flush_writer_audio(mp4_writer_t *writer)
 {
     if (writer->audio.stream_idx < 0 ||
-        (unsigned)writer->audio.stream_idx >= writer->output_ctx->nb_streams) return;
+        (unsigned)writer->audio.stream_idx >= writer->output_ctx->nb_streams) return 0;
     AVStream *stream = writer->output_ctx->streams[writer->audio.stream_idx];
     AVPacket **packets = NULL;
     int count = 0, padding = 0;
-    int ret = transcode_audio_flush(writer->stream_name, &packets, &count, &padding);
+    int ret = mp4_writer_flush_audio(writer, &packets, &count, &padding);
     if (ret >= 0) {
         for (int i = 0; i < count; i++) {
             AVPacket *packet = packets[i];
             packet->stream_index = stream->index;
-            if (i == count - 1 && padding > 0 && padding < packet->duration) {
-                packet->duration -= padding;
-                stream->codecpar->trailing_padding = padding;
+            if (i == count - 1 && padding > 0) {
+                int effective_padding = padding;
+                if (effective_padding > packet->duration) {
+                    effective_padding = packet->duration;
+                }
+                if (effective_padding > 0) {
+                    packet->duration -= effective_padding;
+                    stream->codecpar->trailing_padding = effective_padding;
+                }
             }
             av_packet_rescale_ts(packet, packet->time_base, stream->time_base);
             ret = av_interleaved_write_frame(writer->output_ctx, packet);
@@ -75,6 +82,7 @@ static void flush_writer_audio(mp4_writer_t *writer)
                                     RECORDING_IO_OPERATION_PACKET, ret);
         log_error("Failed to drain AAC audio for %s: %d", writer->stream_name, ret);
     }
+    return ret;
 }
 
 /**
@@ -125,7 +133,13 @@ mp4_writer_t *mp4_writer_create(const char *output_path, const char *stream_name
     // Extract output directory from output path
     safe_strcpy(writer->output_dir, output_path, sizeof(writer->output_dir), 0);
     char *last_slash = strrchr(writer->output_dir, '/');
-    if (last_slash) {
+    if (!last_slash) {
+        // No directory separator: use current directory
+        safe_strcpy(writer->output_dir, ".", sizeof(writer->output_dir), 0);
+    } else if (last_slash == writer->output_dir) {
+        // Path like "/file.mp4": preserve root directory "/"
+        writer->output_dir[1] = '\0';
+    } else {
         *last_slash = '\0';  // Truncate at the last slash to get directory
     }
 
@@ -202,11 +216,12 @@ double get_mp4_file_duration_seconds(const char *path) {
  * was not yet finalized when avformat_open_input was called inside
  * get_recording_end_time(), producing inaccurate durations.
  */
-void mp4_writer_close(mp4_writer_t *writer) {
+int mp4_writer_close(mp4_writer_t *writer) {
     if (!writer) {
         log_warn("NULL writer passed to mp4_writer_close");
-        return;
+        return -1;
     }
+    int status = 0;
 
     log_info("Closing MP4 writer for stream %s at %s",
              writer->stream_name ? writer->stream_name : "unknown",
@@ -226,9 +241,12 @@ void mp4_writer_close(mp4_writer_t *writer) {
      * ------------------------------------------------------------------ */
     if (writer->output_ctx) {
         if (writer->is_initialized && writer->output_ctx->pb) {
-            flush_writer_audio(writer);
+            int flush_ret = flush_writer_audio(writer);
+            if (flush_ret < 0 && status == 0) status = flush_ret;
+
             int ret = av_write_trailer(writer->output_ctx);
             if (ret < 0) {
+                status = ret;
                 recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
                                             RECORDING_IO_OPERATION_TRAILER, ret);
                 char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
@@ -240,6 +258,7 @@ void mp4_writer_close(mp4_writer_t *writer) {
         if (writer->output_ctx->pb) {
             int close_ret = recording_file_close(&writer->output_ctx->pb);
             if (close_ret < 0) {
+                if (status == 0) status = close_ret;
                 recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
                                             RECORDING_IO_OPERATION_CLOSE,
                                             close_ret);
@@ -259,8 +278,13 @@ void mp4_writer_close(mp4_writer_t *writer) {
     }
 
     // A detection clip may stop before its first keyframe initializes the muxer.
+    if (writer->reserved_output && !writer->is_initialized && status == 0) {
+        log_warn("Recording stopped before muxer initialization: %s", writer->output_path);
+        status = AVERROR_INVALIDDATA;
+    }
     int reserved_close = recording_file_close(&writer->reserved_output);
     if (reserved_close < 0) {
+        if (status == 0) status = reserved_close;
         recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
                                     RECORDING_IO_OPERATION_CLOSE, reserved_close);
     }
@@ -269,49 +293,60 @@ void mp4_writer_close(mp4_writer_t *writer) {
      * 4-6. Now that the file is closed: stat size, read actual duration, *
      *      then update the database with accurate values.                *
      * ------------------------------------------------------------------ */
-    if (writer->current_recording_id > 0 && writer->output_path[0] != '\0') {
+    if (status == 0 &&
+        writer->current_recording_id > 0 &&
+        writer->output_path[0] != '\0') {
         struct stat st;
-        uint64_t size_bytes = 0;
-        bool stat_ok = (stat(writer->output_path, &st) == 0);
-
-        if (stat_ok) {
-            size_bytes = (uint64_t)st.st_size;
-            log_info("Final file size for %s: %llu bytes",
-                     writer->output_path, (unsigned long long)size_bytes);
-        } else {
+        // Continuous recording uses record_segment's own muxer, so the
+        // packet writer's is_initialized flag cannot establish completion.
+        if (stat(writer->output_path, &st) != 0) {
             int stat_error = errno;
             recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
                                         RECORDING_IO_OPERATION_FILESYSTEM,
                                         stat_error);
             log_warn("Failed to stat '%s' during close: %s",
                      writer->output_path, strerror(stat_error));
-        }
-
-        /* Use st.st_mtime as end_time baseline: after recording_file_close() this is the
-         * actual wall-clock moment the last byte was written to disk, and it does
-         * not depend on writer->creation_time matching the DB start_time.
-         *
-         * creation_time is set at rotation time while the DB start_time is
-         * recorded at the first keyframe, which can introduce a mismatch of up
-         * to one GOP interval. st.st_mtime avoids this drift entirely.
-         *
-         * get_mp4_file_duration_seconds() is still called for log diagnostics. */
-        time_t end_time = stat_ok ? st.st_mtime : time(NULL);
-        double dur = get_mp4_file_duration_seconds(writer->output_path);
-        if (dur >= 0.0) {
-            log_info("Actual MP4 duration for %s: %.1f s; end_time=%ld (from st.st_mtime)",
-                     writer->output_path, dur, (long)end_time);
+            status = AVERROR(stat_error);
+        } else if (st.st_size <= 0) {
+            log_warn("Leaving empty recording incomplete: %s", writer->output_path);
+            status = AVERROR_INVALIDDATA;
         } else {
-            log_warn("Could not read duration from '%s'; using %s end_time=%ld",
-                     writer->output_path, stat_ok ? "st.st_mtime" : "wall-clock",
-                     (long)end_time);
-        }
+            uint64_t size_bytes = (uint64_t)st.st_size;
+            time_t end_time = st.st_mtime;
+            double dur = get_mp4_file_duration_seconds(writer->output_path);
+            if (dur < 0) {
+                log_error("Failed to probe duration for '%s'; leaving recording (ID: %llu) incomplete",
+                          writer->output_path, (unsigned long long)writer->current_recording_id);
+                status = AVERROR_INVALIDDATA;
+            } else {
+                recording_metadata_t metadata;
+                // A delayed trailer can move mtime past the last frame. Round up
+                // fractional seconds so short clips retain a nonzero interval.
+                if (dur > 0 && get_recording_metadata_by_id(writer->current_recording_id, &metadata) == 0 &&
+                    metadata.start_time > 0) {
+                    // The container duration comes from int64 microseconds.
+                    // Check the sum before narrowing to the platform's time_t.
+                    int64_t seconds = (int64_t)ceil(dur);
+                    int64_t max_time = sizeof(time_t) == 4 ? INT32_MAX : INT64_MAX;
+                    if (seconds <= max_time - metadata.start_time) {
+                        end_time = metadata.start_time + (time_t)seconds;
+                    }
+                }
 
-        update_recording_metadata(writer->current_recording_id, end_time, size_bytes, true);
-        log_info("Marked recording (ID: %llu) as complete (dur=%.1fs, size=%llu bytes)",
-                 (unsigned long long)writer->current_recording_id, dur >= 0 ? dur : 0.0,
-                 (unsigned long long)size_bytes);
-        update_stream_storage_cache_add_recording(writer->stream_name, size_bytes);
+                int metadata_ret =
+                    update_recording_metadata(writer->current_recording_id, end_time, size_bytes, true);
+                if (metadata_ret == 0) {
+                    log_info("Marked recording (ID: %llu) as complete (dur=%.1fs, size=%llu bytes)",
+                             (unsigned long long)writer->current_recording_id, dur,
+                             (unsigned long long)size_bytes);
+                    update_stream_storage_cache_add_recording(writer->stream_name, size_bytes);
+                } else {
+                    log_error("Failed to mark recording (ID: %llu) complete; update result=%d",
+                              (unsigned long long)writer->current_recording_id, metadata_ret);
+                    status = metadata_ret;
+                }
+            }
+        }
     }
 
     if (writer->is_rotating) {
@@ -333,7 +368,7 @@ void mp4_writer_close(mp4_writer_t *writer) {
         log_warn("Failed to destroy audio mutex: %s", strerror(mutex_result));
     }
 
-    cleanup_audio_transcoder(writer->stream_name);
+    mp4_writer_free_audio(writer);
 
     if (writer->pending_audio_codecpar) {
         avcodec_parameters_free(&writer->pending_audio_codecpar);
@@ -344,4 +379,5 @@ void mp4_writer_close(mp4_writer_t *writer) {
     free(writer);
 
     log_info("MP4 writer closed and resources freed");
+    return status;
 }

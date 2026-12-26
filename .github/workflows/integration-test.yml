@@ -217,7 +217,7 @@ jobs:
           git submodule update --init --depth 1 third_party/faac
 
       - name: Set up Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -348,7 +348,7 @@ jobs:
       - name: Install native dependencies
         run: |
           apt-get update
-          apt-get install -y git build-essential cmake pkg-config python3 ca-certificates ffmpeg lcov curl gnupg \
+          apt-get install -y git build-essential cmake pkg-config python3 ca-certificates ffmpeg lcov curl gpg \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libavfilter-dev \
             libswresample-dev libsqlite3-dev libuv1-dev libllhttp-dev \
             libcurl4-openssl-dev libcjson-dev libmbedtls-dev libmosquitto-dev
@@ -359,7 +359,7 @@ jobs:
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git submodule update --init --depth 1 third_party/faac
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -677,7 +677,7 @@ jobs:
           git submodule update --init --depth 1 go2rtc third_party/faac
 
       - name: Set up Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
           cache: npm

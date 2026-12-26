@@ -1,6 +1,6 @@
 # Running LightNVR on Windows with Podman + WSL2
 
-*Verified against LightNVR 0.37.x.*
+*Reviewed for LightNVR 0.51.1 (2026-12-23).*
 
 LightNVR is Linux software. There is no native Windows build and none is planned — on
 Windows you run the published Linux container. This guide uses **Podman** with the
@@ -34,7 +34,7 @@ covers what to change.
 Open PowerShell **as Administrator**:
 
 ```powershell
-wsl --install
+wsl --install --no-distribution
 wsl --update
 ```
 
@@ -152,9 +152,10 @@ another PC. Pick one of these two.
 
 ### Option A — Mirrored networking (recommended)
 
-WSL's mirrored mode makes the VM share the host's network interfaces. This gets you LAN
-access **and** working multicast, which matters because ONVIF camera discovery uses
-multicast. It requires Windows 11 22H2 or higher.
+On Windows 11 22H2 or later, WSL's mirrored mode lets other devices on your LAN
+reach published ports when the firewall allows it. Podman's isolated container
+network can still block multicast discovery. Use the unicast sweep described in
+[Adding cameras](#7-adding-cameras) in both networking modes.
 
 Add to `%UserProfile%\.wslconfig`:
 
@@ -165,11 +166,29 @@ processors=4
 networkingMode=mirrored
 ```
 
-Then allow inbound connections through the Hyper-V firewall, in PowerShell **as
-Administrator**:
+Keep Hyper-V's default inbound policy restrictive. In PowerShell **as Administrator**,
+replace the example subnet with the network your trusted clients use. Run the
+shared settings first, then add only the rules you need. Check that
+`(Get-Command New-NetFirewallHyperVRule).Parameters.ContainsKey('Profiles')`
+returns `True` before continuing. If your version lacks the
+[`-Profiles` parameter](https://learn.microsoft.com/en-us/powershell/module/netsecurity/new-netfirewallhypervrule#-profiles),
+use Option B below to keep access restricted to Private networks.
 
 ```powershell
-Set-NetFirewallHyperVVMSetting -Name '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -DefaultInboundAction Allow
+$LightNvrScope = @{
+    Direction       = 'Inbound'
+    Action          = 'Allow'
+    VMCreatorId     = '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}'
+    RemoteAddresses = '192.168.1.0/24'
+    Profiles        = 'Private'
+}
+
+# Web UI and API
+New-NetFirewallHyperVRule @LightNvrScope -Name 'LightNVR-HTTP' -DisplayName 'LightNVR HTTP' -Protocol TCP -LocalPorts 8080
+
+# Optional WebRTC media
+New-NetFirewallHyperVRule @LightNvrScope -Name 'LightNVR-WebRTC-TCP' -DisplayName 'LightNVR WebRTC TCP' -Protocol TCP -LocalPorts 8555
+New-NetFirewallHyperVRule @LightNvrScope -Name 'LightNVR-WebRTC-UDP' -DisplayName 'LightNVR WebRTC UDP' -Protocol UDP -LocalPorts 8555
 ```
 
 Restart WSL for both to take effect:
@@ -181,15 +200,29 @@ podman machine start
 
 ### Option B — NAT with port forwarding
 
-If you are on Windows 10 or mirrored mode causes trouble (it can interact badly with some
-VPN clients), stay on the default NAT mode and forward the web port from the host:
+If mirrored mode causes trouble (it can interact badly with some VPN clients), stay on
+the default NAT mode and forward the web port from the host:
+
+Do **not** enable external forwarding yet. First complete [6. Run LightNVR](#6-run-lightnvr),
+sign in on `http://127.0.0.1:8080`, and change the default `admin/admin` credentials.
+
+After the password is changed, open **PowerShell as Administrator** and add a scoped
+port proxy + firewall rule for your trusted LAN only:
 
 ```powershell
-netsh interface portproxy add v4tov4 listenport=8080 listenaddress=0.0.0.0 connectport=8080 connectaddress=127.0.0.1
-New-NetFirewallRule -DisplayName "LightNVR Web UI" -Direction Inbound -Protocol TCP -LocalPort 8080 -Action Allow
+# Replace these with values for your environment
+$ListenAddress = "192.168.1.10"      # Host interface IP to expose (not 0.0.0.0)
+$TrustedSubnet = "192.168.1.0/24"    # Only clients from this subnet can connect
+
+netsh interface portproxy add v4tov4 listenport=8080 listenaddress=$ListenAddress connectport=8080 connectaddress=127.0.0.1
+New-NetFirewallRule -DisplayName "LightNVR Web UI (Private LAN)" -Direction Inbound -Protocol TCP -LocalPort 8080 -Profile Private -RemoteAddress $TrustedSubnet -Action Allow
 ```
 
-Repeat for any other port you need to expose (8554 RTSP, 8555 WebRTC).
+For each additional TCP port, such as 8555, add a port proxy and a matching
+firewall rule. Give the rule a unique display name, keep the Private profile,
+and use `-RemoteAddress $TrustedSubnet`. The proxy forwards TCP only. For WebRTC
+over UDP on 8555, use mirrored networking or another UDP-capable solution.
+
 With NAT, **ONVIF auto-discovery by multicast will not work** — see
 [Adding cameras](#7-adding-cameras).
 
@@ -203,8 +236,7 @@ Replace `192.168.1.0/24` with your actual camera network and set your timezone:
 podman run -d `
   --name lightnvr `
   --restart always `
-  -p 8080:8080 `
-  -p 8554:8554 `
+  -p 127.0.0.1:8080:8080 `
   -p 8555:8555 `
   -p 8555:8555/udp `
   -v lightnvr-config:/etc/lightnvr `
@@ -217,6 +249,25 @@ podman run -d `
 (Those are PowerShell backticks for line continuation, not quotes. In CMD, use `^`, or
 just put it all on one line.)
 
+The `-p 127.0.0.1:8080:8080` mapping keeps the web UI local-only for first start. After
+you change the default password, recreate the container with a non-loopback bind if you
+want LAN access:
+
+```powershell
+podman rm -f lightnvr
+podman run -d `
+  --name lightnvr `
+  --restart always `
+  -p 8080:8080 `
+  -p 8555:8555 `
+  -p 8555:8555/udp `
+  -v lightnvr-config:/etc/lightnvr `
+  -v lightnvr-data:/var/lib/lightnvr/data `
+  -e TZ=America/New_York `
+  -e LIGHTNVR_ONVIF_NETWORK=192.168.1.0/24 `
+  ghcr.io/opensensor/lightnvr:latest
+```
+
 Watch it come up:
 
 ```powershell
@@ -226,9 +277,9 @@ podman logs -f lightnvr
 Then open **http://localhost:8080**.
 
 > **Change the password immediately.** The container ships with `admin` / `admin` and the
-> web server binds to `0.0.0.0`. Once you expose port 8080 to your LAN, those credentials
-> are all that stands in front of your cameras. LightNVR makes you replace it
-> on first login; do that before exposing the port.
+> web server binds to `0.0.0.0`. Keep the initial mapping on `127.0.0.1` only, complete
+> first login, and verify the password change before exposing port 8080 to your LAN.
+> Those credentials are all that stands in front of your cameras until you replace them.
 
 ### Ports, and which ones you actually need
 
@@ -236,8 +287,13 @@ Then open **http://localhost:8080**.
 |---|---|---|
 | 8080 | Web UI and API | Always |
 | 1984 | Internal go2rtc API | No — use authenticated same-origin proxy routes |
-| 8554 | RTSP restream | Only if other apps pull streams from LightNVR |
+| 8554 | RTSP restream | No (managed go2rtc binds this to loopback inside the container) |
 | 8555 TCP+UDP | WebRTC | Only for low-latency live view from other devices |
+
+> Managed go2rtc binds `8554` to loopback inside the container. Publishing/mapping `8554`
+> in Podman run or Quadlet does not create an externally usable RTSP restream endpoint.
+> If you need external RTSP access, configure and use the direct-playback endpoint
+> documented in `CONFIGURATION.md`.
 
 ---
 
@@ -245,17 +301,23 @@ Then open **http://localhost:8080**.
 
 `LIGHTNVR_ONVIF_NETWORK` is what makes discovery work from inside a container. LightNVR
 sweeps that CIDR range with unicast probes, which crosses NAT fine — this is why it is set
-in the run command above. It falls back to multicast WS-Discovery, and *that* part only
-works in mirrored networking mode.
+in the run command above, and why it should be set correctly in both NAT and mirrored mode.
+LightNVR can also use multicast WS-Discovery, but mirrored WSL networking alone does not
+make multicast discovery work through Podman's default isolated container network.
+Multicast discovery requires an additional multicast-capable container networking setup.
 
 So:
 
-- **Mirrored mode** — discovery works both ways. Use **Settings → ONVIF Discovery**.
+- **Mirrored mode** — keep `LIGHTNVR_ONVIF_NETWORK` set and use **Settings → ONVIF Discovery**.
+  Unicast sweep remains the reliable path unless you also configure multicast-capable
+  container networking.
 - **NAT mode** — set `LIGHTNVR_ONVIF_NETWORK` to the right subnet and discovery still
   works via the unicast sweep. If a camera does not appear, add it manually by RTSP URL.
 
-Outbound connections to cameras work in either mode. NAT only breaks *discovery*, never
-recording.
+Outbound connections to cameras work in either mode, but NAT can still affect recording
+for RTSP streams that negotiate separate inbound RTP/RTCP UDP media flows. If recording is
+unreliable through NAT, use RTSP-over-TCP (interleaved) so media stays on the RTSP control
+connection.
 
 ---
 
@@ -323,9 +385,9 @@ Description=LightNVR
 
 [Container]
 Image=ghcr.io/opensensor/lightnvr:latest
+ContainerName=lightnvr
 AutoUpdate=registry
 PublishPort=8080:8080
-PublishPort=8554:8554
 PublishPort=8555:8555
 PublishPort=8555:8555/udp
 Volume=lightnvr-config:/etc/lightnvr
@@ -351,23 +413,75 @@ exit
 
 ## Updating
 
+**Quadlet.** Run these commands from PowerShell to update only LightNVR. Use the
+same image tag as the unit.
+
 ```powershell
 podman pull ghcr.io/opensensor/lightnvr:latest
-podman stop lightnvr
-podman rm lightnvr
-# re-run the podman run command from step 6
+if ($LASTEXITCODE -eq 0) {
+    podman machine ssh podman-machine-default systemctl --user restart lightnvr.service
+}
+```
+
+Alternatively, run `podman machine ssh podman-machine-default podman auto-update`
+to update all eligible units for the machine user, including LightNVR.
+
+**Standalone container.** If you used [step 6](#6-run-lightnvr) without Quadlet,
+pull the new image, stop and remove the old container, then repeat your original
+`podman run` command with the same volumes and port bindings.
+
+```powershell
+podman pull ghcr.io/opensensor/lightnvr:latest
+if ($LASTEXITCODE -eq 0) { podman stop lightnvr }
+if ($LASTEXITCODE -eq 0) { podman rm lightnvr }
 ```
 
 Your config and recordings are in the named volumes, so they survive. Pin a version tag
-instead of `latest` (for example `ghcr.io/opensensor/lightnvr:0.37.1`) if you would rather
+instead of `latest` (for example `ghcr.io/opensensor/lightnvr:0.51.1`) if you would rather
 choose when to move.
 
 ## Backing up
 
-The database and recordings both live in `lightnvr-data`. To pull a copy out to Windows:
+The database and recordings both live in `lightnvr-data`. To back up SQLite,
+keep LightNVR stopped while copying the entire database directory. This backup
+does not include recordings.
+
+**Quadlet.** Stopping the unit can remove the container. Open `podman machine ssh`
+and archive the database directly from the named volume in the Linux shell.
+
+```bash
+(
+    set -eu
+    umask 077
+    data=$(podman volume inspect --format '{{.Mountpoint}}' lightnvr-data)
+    systemctl --user stop lightnvr.service
+    trap 'systemctl --user start lightnvr.service' EXIT
+    archive=$(mktemp "$HOME/lightnvr-database.XXXXXXXX")
+    podman unshare tar -C "$data" -cf "$archive" database
+    mv "$archive" "$HOME/lightnvr-database.tar"
+)
+exit
+```
+
+After a successful backup, copy the archive to Windows from PowerShell.
 
 ```powershell
-podman cp lightnvr:/var/lib/lightnvr/data/database C:\lightnvr-backup\
+podman machine cp podman-machine-default:~/lightnvr-database.tar "lightnvr-database-$(Get-Date -Format yyyyMMdd-HHmmss).tar"
+```
+
+**Standalone container.** Use PowerShell with a fresh backup directory.
+
+```powershell
+$Backup = New-Item -ErrorAction Stop -ItemType Directory -Path (Join-Path $HOME "lightnvr-backup-$(Get-Date -Format yyyyMMdd-HHmmss)")
+podman stop lightnvr
+if ($LASTEXITCODE -eq 0) {
+    try {
+        podman cp lightnvr:/var/lib/lightnvr/data/database $Backup.FullName
+        if ($LASTEXITCODE -ne 0) { throw "Database copy failed" }
+    } finally {
+        podman start lightnvr
+    }
+}
 ```
 
 Or browse the volume directly in Explorer through `\\wsl.localhost\podman-machine-default\`.
@@ -382,7 +496,7 @@ causes problems.
 |---|---|---|
 | `podman machine start` fails with a WSL error | WSL not updated | `wsl --update`, then retry |
 | Web UI works on the PC but not from a phone | Ports bind to 127.0.0.1 only | Mirrored mode, or `netsh portproxy` — [step 5](#5-choose-how-you-will-reach-the-web-ui) |
-| ONVIF discovery finds nothing | Multicast does not cross NAT | Set `LIGHTNVR_ONVIF_NETWORK` to your camera subnet, or switch to mirrored mode |
+| ONVIF discovery finds nothing | Multicast does not cross NAT | Set `LIGHTNVR_ONVIF_NETWORK` to your camera subnet in either mode |
 | Recording timestamps are wrong | Timezone not set | Pass `-e TZ=Your/Zone` |
 | "database is locked", corruption | Database on a `C:\` bind mount | Move to a named volume — [Storage](#storage-decide-this-before-you-start) |
 | Container killed unexpectedly | WSL VM memory too low | Raise `memory=` in `.wslconfig`, `wsl --shutdown`, restart |
@@ -401,19 +515,60 @@ For problems that are not Windows-specific, [TROUBLESHOOTING.md](TROUBLESHOOTING
 
 ## Uninstalling
 
+For Quadlet, remove the unit from the machine user’s systemd configuration.
+
 ```powershell
-podman stop lightnvr
-podman rm lightnvr
-podman volume rm lightnvr-config lightnvr-data   # deletes recordings
+podman machine ssh podman-machine-default systemctl --user stop lightnvr.service
+podman machine ssh podman-machine-default rm .config/containers/systemd/lightnvr.container
+podman machine ssh podman-machine-default systemctl --user daemon-reload
+```
+
+For the standalone container, run `podman stop lightnvr` and `podman rm lightnvr` instead.
+
+### Remove only LightNVR
+
+Keep the named volumes to preserve your configuration and recordings. Uncomment the command
+only if you also want to **delete both volumes and all recordings**.
+
+```powershell
+# podman volume rm lightnvr-config lightnvr-data
+```
+
+### Remove network rules
+
+In PowerShell **as Administrator**, follow the option you used in step 5.
+
+**Option A — mirrored networking.** Remove only the rules you created.
+
+```powershell
+Remove-NetFirewallHyperVRule -Name 'LightNVR-HTTP'
+Remove-NetFirewallHyperVRule -Name 'LightNVR-WebRTC-TCP'
+Remove-NetFirewallHyperVRule -Name 'LightNVR-WebRTC-UDP'
+```
+
+**Option B — NAT.** Remove only the port proxies and firewall rules you added.
+Use the same listen address you configured during setup.
+
+```powershell
+# Primary web UI proxy (example address from setup)
+netsh interface portproxy delete v4tov4 listenport=8080 listenaddress=192.168.1.10
+
+# Remove any additional TCP proxies you added
+# netsh interface portproxy delete v4tov4 listenport=8555 listenaddress=192.168.1.10
+
+# Remove the web UI rule. Repeat with the names of any additional rules you created.
+Remove-NetFirewallRule -DisplayName "LightNVR Web UI (Private LAN)"
+```
+
+### Optional: remove Podman completely (destructive)
+
+**Back up any data you need first.** Removing the Podman machine deletes all containers and
+volumes in that machine (including unrelated workloads), even if you skipped volume removal above.
+
+```powershell
 podman machine stop
 podman machine rm podman-machine-default
 winget uninstall RedHat.Podman
-```
-
-If you added port proxies, remove them:
-
-```powershell
-netsh interface portproxy delete v4tov4 listenport=8080 listenaddress=0.0.0.0
 ```
 
 ---
